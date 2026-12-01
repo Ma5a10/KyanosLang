@@ -161,7 +161,7 @@ C の API（例: `qsort` や OS イベントリスナー）に関数ポインタ
   - 状態（環境レコード）をキャプチャするクロージャは 16 バイトの Fat Pointer（コードポインタ + 環境ポインタ）となるため、C の関数ポインタ型に渡そうとすると **コンパイルエラー** となる。
 * **ユーザーデータ（Context / Baton）と ORC オブジェクト寿命管理 (`FFI.intoRaw` / `borrowRaw` / `fromRaw`)**:
   - C 側が `void* user_data` を受け取るコールバック API に Kyanos の `class`（ORC 管理オブジェクト）を渡す場合、単なる `obj as rawptr` の直接キャストはスコープ脱出時の即時解放（Use-After-Free）を招くため **コンパイルエラー** とする。
-  - 代わりに、標準ライブラリ `std::ffi` の以下の 3 つの明示的ライフサイクル管理 API を使用する：
+  - 代わりに、標準ライブラリ `kyanos:ffi`（`import { FFI } from "kyanos:ffi"`）の以下の 3 つの明示的ライフサイクル管理 API を使用する：
     1. **`FFI.intoRaw(obj: T): rawptr`**: ORC の参照カウントを `+1`（保持）して自動解放を抑止し、生ポインタ `rawptr` に変換して C 側へ所有権を預ける。
     2. **`FFI.borrowRaw<T>(ptr: rawptr): T` (`unsafe`)**: C のコールバック実行中などに、参照カウントを増減させずに `rawptr` から一時的にクラス参照 `T` を復元してアクセスする。
     3. **`FFI.fromRaw<T>(ptr: rawptr): T` (`unsafe`)**: C 側での利用完了時に呼び出し、預けていた所有権を Kyanos の ORC 管理下へ回収する（戻り値の変数がスコープを抜けた時点で参照カウントが `-1` され解放される）。
@@ -363,7 +363,7 @@ Kyanos の関数内で回復不能なパニック（ゼロ除算、配列範囲�
 
 #### プラットフォーム依存型エイリアス (C Compatibility Types)
 
-C 言語の `long` は、Windows (LLP64: 32bit) と Linux/macOS (LP64: 64bit) でサイズが異なる。クロスプラットフォームな C バインディングを安全に記述するため、標準ライブラリ `std::ffi` にて以下のエイリアスを提供する：
+C 言語の `long` は、Windows (LLP64: 32bit) と Linux/macOS (LP64: 64bit) でサイズが異なる。クロスプラットフォームな C バインディングを安全に記述するため、標準ライブラリ `kyanos:ffi` にて以下のエイリアスを提供する：
 
 * `c_char`: プラットフォーム依存の `char`（`byte` または `ubyte`）
 * `c_int`: 常に C の `int`（通常 `int32`）
@@ -433,7 +433,7 @@ unsafe {
 let ptr: *int = null
 
 if (ptr == null) {
-    println("Pointer is null")
+    console.log("Pointer is null")
 }
 
 let arr: int[4] = [10, 20, 30, 40]
@@ -441,15 +441,15 @@ let pArr: *int = &arr as *int
 
 unsafe {
     // 1. Dereference (*ptr)
-    println(`First: ${*pArr}`) // 10
+    console.log(`First: ${*pArr}`) // 10
 
     // 2. Pointer indexing (ptr[i])
     pArr[1] = 200
-    println(`Second: ${pArr[1]}`) // 200
+    console.log(`Second: ${pArr[1]}`) // 200
 
     // 3. Pointer arithmetic (ptr + i)
     let pThird = pArr + 2
-    println(`Third: ${*pThird}`) // 30
+    console.log(`Third: ${*pThird}`) // 30
 }
 ```
 

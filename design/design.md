@@ -89,7 +89,7 @@ interface HasPosition {
 }
 
 function printPosition(pos: HasPosition) {
-    println(`Position: (${pos.x}, ${pos.y})`);
+    console.log(`Position: (${pos.x}, ${pos.y})`);
 }
 
 // 2. 構造体 (値型・スタック): HasPosition の形状を満たすため渡せる
@@ -131,7 +131,7 @@ flowchart BT
 
 * **全クラスの暗黙継承**:
   - すべての `class` は、基底クラスが明示されない限り暗黙的に `Object` を継承する。
-  - すべての型で共通の標準メソッド（`.toString()`, `.equals()`, `.hashCode()` など）が利用可能。
+  - すべての型で共通の標準メソッド（`.toString()`, `.equals()`, `.getHashCode()` など）が利用可能。
 * **プリミティブ型・構造体の概念的継承と最適化**:
   - プリミティブ型や `struct` も概念上は `Object` の派生として扱われ、`42.toString()` のような直感的な記述が可能。
   - **実行時オーバーヘッドの排除 (Zero-cost Primitive Optimization)**:
@@ -153,7 +153,8 @@ flowchart BT
     - **文字単位の $O(1)$ ランダムアクセス**: `str[i]` は文字幅に応じたオフセット（`i * width`）で即座にアクセスでき、戻り値は `char`。文字の途中で切れる不整合が原理的に発生しない。
     - **直感的な文字数管理**: `str.length` は文字（コードポイント）数を常に $O(1)$ で取得可能。
   - **C-FFI / 外部連携**:
-    - C言語（`const char*`）や OS/ネットワークI/O（UTF-8 前提）と連携する際は、明示的な変換メソッド（`str.toUtf8(): ubyte[]`, `str.toCString(): CString` 等、ポインタ取得は `cStr.asPtr(): *const ubyte`）を利用。
+    - C言語（`const char*`）と連携する際は、明示的な変換メソッド（`str.toCString(): CString`、ポインタ取得は `cStr.asPtr(): *const ubyte`）を利用。
+    - OS/ネットワーク I/O 向けの UTF-8 等バイト列変換は `string` のメソッドではなく、標準ライブラリの `TextEncoder` / `TextDecoder` 等の専用クラスで行う。
 - **低レベルポインタ**: `*T` (可変生ポインタ), `*const T` (不変生ポインタ), `rawptr` (Cの `void*`)
 - **参照**: `&T` (可変参照), `&const T` (不変参照)
   - **`mut` キーワードの排除と `const` による統一**: ポインタ・参照ともに `mut` キーワードは設けず、`const` の有無（可変: `*T` / `&T`、不変: `*const T` / `&const T`）で一貫して表現する。
@@ -207,7 +208,7 @@ flowchart BT
   - **引数受け渡し規則 (値コピー & 参照渡し)**: 関数引数に `arr: T[N]` をそのまま指定した場合は、C言語のようなポインタ退化（Array-to-Pointer Decay）は起こらず、`struct` と同様に**配列全体が値コピー（By-value Copy）**される。コピーのオーバーヘッドを避ける場合や呼び出し元配列を直接更新したい場合は、[3.3] で定義した参照（不変参照 `&const T[N]` または可変参照 `&T[N]`）を明示的に使用する。
 * **スライス (`.slice()` メソッド)**:
   - **JavaScript 同様のシャローコピー**: 配列（`T[]`）や固定長配列（`T[N]`）に対する `.slice(start, end)` は、切り出した要素を持つ新しい動的配列（`T[]`、ヒープ/ORC管理）を生成して返却。
-  - **安全性と直感性**: ライフタイムやダングリングポインタ（Use-After-Free）の懸念が原理的に存在せず、関数から自由に `return` 可能。文字列の `string.slice()` とも一貫した仕様。
+  - **安全性と直感性**: ライフタイムやダングリングポインタ（Use-After-Free）の懸念が原理的に存在せず、関数から自由に `return` 可能。文字列の `string.substring()` とも一貫した仕様（新しいコピーを生成）。
   - **高性能・ゼロコスト処理向けアプローチ**:
     - ゲームループやパケット解析など、ヒープ割り当てを一切行わない極限のパフォーマンスが求められる場合は、JS/TS の `TypedArray` / `ArrayBuffer` 的なアプローチ（例: `ByteBuffer` や生ポインタ `*const T` + 長さ）を用いてゼロコピー処理を行う。
 
@@ -305,7 +306,7 @@ let a = 1; let b = 2
 let count: int = 10
 let ratio: double = (count as double) / 3.0
 // 内部的に "Count: " + count.toString() + ", Ratio: " + ratio.toString() へ脱糖
-println(`Count: ${count}, Ratio: ${ratio}`)
+console.log(`Count: ${count}, Ratio: ${ratio}`)
 
 // 3. 値型 (struct, 固定長配列): const は完全不変 (フィールド変更も禁止)
 struct Point { x: double; y: double; }
@@ -324,18 +325,18 @@ user.name = "Bob" // OK: 参照先のプロパティ変更は許可
 let s1 = "hello"
 let s2 = "hello"
 if (s1 == s2) { // 文字列の内容比較 (true)
-    println("Strings match")
+    console.log("Strings match")
 }
 
 if (counter < 10) {
     let message = "Counting..." // ifブロック内のみ有効
     counter += 1
-    println(message)
+    console.log(message)
 }
-// println(message) // コンパイルエラー: スコープ外
+// console.log(message) // コンパイルエラー: スコープ外
 
 for (let i = 0; i < 5; i += 1) {
-    println(`Index: ${i}`)
+    console.log(`Index: ${i}`)
 }
 ```
 
@@ -372,8 +373,8 @@ function makeCounter(step: int): () => int {
 }
 
 let counter = makeCounter(2);
-println(`Count: ${counter()}`); // 2
-println(`Count: ${counter()}`); // 4
+console.log(`Count: ${counter()}`); // 2
+console.log(`Count: ${counter()}`); // 4
 
 // 4. 高階関数への受け渡し
 function apply(x: int, f: (v: int) => int): int {
@@ -422,7 +423,7 @@ class AdminUser extends User {
 
     printRole() {
         // protected なメンバにはサブクラスからアクセス可能
-        println(`Role: ${this.role}`);
+        console.log(`Role: ${this.role}`);
         // this.passwordHash; // コンパイルエラー: private のためアクセス不可
     }
 }
@@ -453,7 +454,7 @@ let v1 = new Vector2(10.0, 20.0); // または Vector2 { x: 10.0, y: 20.0 }
 v1.add(5.0, 5.0);                 // OK: let 宣言なので変更メソッドを呼出可能
 
 const v2 = Vector2 { x: 3.0, y: 4.0 };
-println(`Length: ${v2.length()}`); // OK: 読み取り専用メソッドは呼出可能
+console.log(`Length: ${v2.length()}`); // OK: 読み取り専用メソッドは呼出可能
 // v2.add(1.0, 1.0);               // コンパイルエラー: const 変数への変更メソッド呼び出しは不可
 
 // 構造体: 固定長配列のインライン展開 (C-ABI互換)
@@ -498,7 +499,7 @@ class FileHandle implements Disposable {
     path: string
     constructor(path: string) { this.path = path }
     dispose() {
-        println(`Closing file: ${this.path}`)
+        console.log(`Closing file: ${this.path}`)
     }
 }
 
@@ -513,7 +514,7 @@ function increment(target: &int) {
 }
 
 function printValue(target: &const int) {
-    println(`Value: ${target}`)
+    console.log(`Value: ${target}`)
 }
 
 let val: int = 42
@@ -529,7 +530,7 @@ let ptr: *int = &val
 unsafe {
     *ptr = 100
 }
-println(`Modified: ${val}`) // 100
+console.log(`Modified: ${val}`) // 100
 ```
 
 ### 5.5 モジュールシステム (Module System: ES Modulesスタイル)
@@ -565,7 +566,7 @@ import { PI, add, Point } from "./math";
 function main(): int {
     let pt = Point { x: 0.0, y: PI };
     let sum = add(10, 20);
-    println(`Sum: ${sum}`);
+    console.log(`Sum: ${sum}`);
     return 0;
 }
 ```
@@ -608,7 +609,7 @@ function readFile(path: string): Result<string, FileError> {
 function loadConfig(): Result<string, FileError> {
     // readFile が Err を返した時点で自動的に呼び出し元へ Err が早期リターンされる
     let content = try readFile("config.json");
-    println("Config loaded successfully.");
+    console.log("Config loaded successfully.");
     return Ok(content);
 }
 
@@ -616,11 +617,11 @@ function loadConfig(): Result<string, FileError> {
 function run() {
     switch (loadConfig()) {
         case Ok(let cfg):
-            println(`Config: ${cfg}`);
+            console.log(`Config: ${cfg}`);
         case Err(let err) when err == FileError.NotFound:
-            println("Config file not found, using default.");
+            console.log("Config file not found, using default.");
         case Err(let err):
-            println("Failed to load config.");
+            console.log("Failed to load config.");
     }
 
     // またはフォールバック値を取得
@@ -656,13 +657,13 @@ let pt = Point { x: 0, y: 10 };
 
 switch (pt) {
     case Point { x: 0, y: 0 }:
-        println("原点");
+        console.log("原点");
     case Point { x: 0, y: let y } when y > 0:
-        println(`正のY軸: ${y}`);
+        console.log(`正のY軸: ${y}`);
     case Point { x: let x, y: let y }:
-        println(`座標: (${x}, ${y})`);
+        console.log(`座標: (${x}, ${y})`);
     default:
-        println("その他");
+        console.log("その他");
 }
 ```
 
@@ -710,11 +711,11 @@ let numPair = Pair { first: 10, second: 20 }; // デフォルトで Pair<double,
 // 1. 可変長動的配列 (型推論: 単体では double[]、後続の sub1: int[] からの逆推論により int[]、ヒープ/ORC管理)
 let dynamicArr = [1, 2, 3, 4, 5];
 dynamicArr.push(6);
-println(`Dynamic Length: ${dynamicArr.length}`); // 6
+console.log(`Dynamic Length: ${dynamicArr.length}`); // 6
 
 // 2. 固定長配列 (型明示: int[5]、スタック確保値型・ヒープ確保ゼロ)
 let fixedArr: int[5] = [10, 20, 30, 40, 50];
-println(`Fixed Element: ${fixedArr[0]}`);
+console.log(`Fixed Element: ${fixedArr[0]}`);
 
 // 3. .slice() メソッドによる切り出し (シャローコピー: 新しい配列 T[] を生成)
 function sum(arr: int[]): int {
@@ -732,9 +733,9 @@ let sub2: int[] = fixedArr.slice(0, 3);    // [10, 20, 30] (固定長から新�
 sum(sub1);
 sum(fixedArr.slice(2)); // 引数で直接 slice() しても安全に受け渡し可能
 
-// 4. 文字列のスライスと文字アクセス (文字単位・新しい string を生成)
+// 4. 部分文字列の取得と文字アクセス (文字単位・新しい string を生成)
 let text = "Hello, Kyanos!";
-let greeting: string = text.slice(0, 5); // "Hello" (文字単位で新しい string を生成)
+let greeting: string = text.substring(0, 5); // "Hello" (文字単位で新しい string を生成)
 let ch: char = text[0];                 // 'H' (O(1) アクセス)
 ```
 
@@ -747,7 +748,7 @@ let ch: char = text[0];                 // 'H' (O(1) アクセス)
 let point2D = { x: 10, y: 20 };
 // スプレッド構文で新しい匿名構造体型 { x: double, y: double, z: double } を合成
 let point3D = { ...point2D, z: 30 };
-println(`Point3D: (${point3D.x}, ${point3D.y}, ${point3D.z})`);
+console.log(`Point3D: (${point3D.x}, ${point3D.y}, ${point3D.z})`);
 
 // 1.2 関数・メソッドを含むオブジェクトと interface 適合
 interface ClickListener {
@@ -761,7 +762,7 @@ function register(listener: ClickListener) {
 // クラスを作らず即席で interface を満たす (動的 interface に渡す際に自動ボックス化され安全)
 register({
     onClick(x: int, y: int) {
-        println(`Clicked: (${x}, ${y})`);
+        console.log(`Clicked: (${x}, ${y})`);
     }
 });
 
@@ -776,12 +777,12 @@ config["timeout"] = "30";         // ブラケット記法で新規プロパテ�
 
 // 参照時の戻り値型は V? (Option<V>) となり、?? や ?. で安全に扱える
 let host: string = config.host ?? "127.0.0.1"; // 存在しない場合のフォールバック
-println(`Host: ${host}`);
+console.log(`Host: ${host}`);
 
 // 組み込みメンバ (size 等) とキー名が衝突する場合はブラケット記法を使用
 config["size"] = "large";
-println(`Map elements: ${config.size}`);    // 組み込みプロパティ (要素数)
-println(`Key 'size': ${config["size"]}`);   // キー "size" の値
+console.log(`Map elements: ${config.size}`);    // 組み込みプロパティ (要素数)
+console.log(`Key 'size': ${config["size"]}`);   // キー "size" の値
 
 // delete 演算子による動的削除
 delete config.timeout;
@@ -802,7 +803,7 @@ delete config["port"];
 ```typescript
 // 1. async / await による非同期 I/O 処理
 async function fetchUserData(userId: ulong): Promise<string> {
-    println(`Fetching user ${userId}...`)
+    console.log(`Fetching user ${userId}...`)
     // 非同期I/O呼び出し (スレッドをブロックしない)
     let res = await httpGet(`https://api.example.com/users/${userId}`)
     return res.body
@@ -839,7 +840,7 @@ async function main() {
     let result2 = await calcTask2
     let message = await ch.recv()
 
-    println(`User: ${userData}, Results: ${result1}, ${result2}, Msg: ${message}`)
+    console.log(`User: ${userData}, Results: ${result1}, ${result2}, Msg: ${message}`)
 }
 ```
 
@@ -866,7 +867,7 @@ flowchart TD
    - 四則演算、変数宣言 (`let`/`const`)、基本型 (`int`, `double`) の字句・構文解析。
    - LLVM IR 生成による `main` 関数のリターンコード出力・基本計算。
 2. **フェーズ 2: 制御構文と関数 (Control Flow & Functions)**
-   - `if` / `while` / `for`、ユーザー定義関数、標準出力呼び出し (`println` / C `printf`)。
+   - `if` / `while` / `for`、ユーザー定義関数、標準出力呼び出し (`console.log` / C `printf`)。
 3. **フェーズ 3: 構造体・クラスとハイブリッド型システム**
    - `struct`（値型・スタック）と `class`（参照型・コンストラクタ）のメモリレイアウト。
    - `interface` と構造的型付け（まずは静的単相化／ジェネリクス展開）。

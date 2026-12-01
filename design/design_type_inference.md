@@ -192,14 +192,14 @@ x = 10;    // The type of x is now fixed (double by fallback, or int if used in 
 
 ```typescript
 let value;
-// println(value); // Compile Error: Variable 'value' is used before being assigned
+// console.log(value); // Compile Error: Variable 'value' is used before being assigned
 
 if (flag) {
     value = 100;
 } else {
     value = 200;
 }
-println(value); // OK: Guaranteed to be initialized in all code paths
+console.log(value); // OK: Guaranteed to be initialized in all code paths
 ```
 
 #### 分岐での型整合性検査
@@ -234,7 +234,7 @@ function calculateArea(width: double, height: double) {
 
 // 2. No return value -> inferred as void
 function logMessage(msg: string) {
-    println(`[LOG] ${msg}`);
+    console.log(`[LOG] ${msg}`);
 }
 
 // 3. Recursive function -> explicit return type is required
@@ -304,10 +304,10 @@ let res = parseNumber("123");
 switch (res) {
     case Ok(let val):
         // val is statically inferred as double
-        println(`Value: ${val * 2}`);
+        console.log(`Value: ${val * 2}`);
     case Err(let err):
         // err is statically inferred as string
-        println(`Failed: ${err}`);
+        console.log(`Failed: ${err}`);
 }
 ```
 
@@ -323,11 +323,11 @@ let optionalName: string? = getName();
 
 if (optionalName != null) {
     // Inside this block, optionalName is narrowed from string? to string
-    println(optionalName.length);
+    console.log(optionalName.length);
 
     // If reassigned to null, narrowing is immediately reset back to string?
     optionalName = null;
-    // println(optionalName.length); // Compile Error: optionalName is now string? again
+    // console.log(optionalName.length); // Compile Error: optionalName is now string? again
 }
 ```
 
@@ -347,7 +347,7 @@ if (optionalName != null) {
 function processEntity(entity: Entity) {
     if (entity is Player) {
         // `entity` is narrowed from `Entity` to `Player`
-        println(`Player name: ${entity.playerName}`);
+        console.log(`Player name: ${entity.playerName}`);
     }
 }
 
@@ -355,7 +355,7 @@ function processEntity(entity: Entity) {
 let boxed: Object = 42;
 if (boxed is int) {
     // `boxed` is narrowed to unboxed `int`
-    println(`Doubled: ${boxed * 2}`);
+    console.log(`Doubled: ${boxed * 2}`);
 }
 
 // 3. User-defined type guard (`param is Type`)
