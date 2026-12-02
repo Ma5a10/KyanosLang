@@ -133,9 +133,32 @@ list.push(10);    // Inferred as double[] upon first push
 // list.push("a"); // Compile Error: cannot push string into double[]
 ```
 
-### 3.3 オブジェクトリテラル
-* **識別子キー `{ x: 1, y: 2 }`**: 匿名構造体（値型・スタック確保）として推論。
+### 3.3 オブジェクトリテラル（匿名構造体 & ディクショナリ）
+* **識別子キー `{ x: 1, y: 2 }`**: 匿名構造体（値型・スタック確保）として推論。各フィールドの数値リテラルにも 2.1 の逆推論＋`double` フォールバック規則が適用される。
 * **文字列キー `{ "x": 1, "y": 2 }`**: ディクショナリ型（`Map<string, V>`、参照型・ヒープ確保）として推論。
+* **異種値型・混在・空リテラル・計算キー/スプレッドの推論規則**:
+  1. **異種値型の暗黙 `Object` 化禁止**: 3.1 の配列リテラルと同一規則に従い、型注釈のない `{ "a": 1, "b": "x" }` はコンパイルエラーとする（数値リテラル混在は `double`、共通のユーザー定義基底クラスは基底クラスへ統一、`Map<string, Object>` 明示時のみ自動ボックス化を許可）。
+  2. **空リテラル `{}`**: 期待される型（文脈）が `Map<string, V>` の場合は空ディクショナリ `Map<string, V>`、それ以外は空の匿名構造体 `{}`（値型）として推論する。
+  3. **キー種別の混在禁止**: 1 つのリテラル内に識別子キー（匿名構造体）と文字列キー（ディクショナリ）を混在させた場合はコンパイルエラーとする。
+  4. **計算キー (`[expr]: val`) とディクショナリスプレッド (`...`)**: 計算キーを含むリテラルはディクショナリとして推論する（匿名構造体では静的フィールド名が確定できないため禁止）。`{ ...dictA, "k": val }` のような `Map` スプレッドもサポートし、キー重複時は後方優先・値型は 3.1 の共通型規則で統一する（匿名構造体とディクショナリのスプレッド混在はコンパイルエラー）。
+
+```typescript
+// 1. Dictionary with uniform value types (numeric literals default to double unless constrained)
+let scores = { "alice": 100, "bob": 95 }; // Map<string, double> (or Map<string, int> in int context)
+
+// 2. Heterogeneous values require explicit Map<string, Object>
+// let badDict = { "a": 1, "b": "x" }; // Compile Error: Incompatible value types
+let anyDict: Map<string, Object> = { "a": 1, "b": "x" }; // OK
+
+// 3. Empty literal '{}' depends on expected type
+let emptyStruct = {};                  // Anonymous struct {} (value type)
+let emptyDict: Map<string, int> = {};  // Empty Map<string, int>
+
+// 4. Computed key and dictionary spread
+let key = "host";
+let base = { "port": "8080" };
+let merged = { ...base, [key]: "localhost" }; // Map<string, string>
+```
 
 ### 3.4 `Option<T>` (`null` / `None`) および `Result<T, E>` (`Ok` / `Err`) の文脈推論
 空配列 `[]` と同様、単体では型パラメータの一部が決定できない以下の値・コンストラクタは、**期待される型（変数型注釈、関数の戻り値型、他方の分岐など）の文脈から不足している型パラメータを推論**する。文脈が存在しない単独宣言はコンパイルエラーとなる。
