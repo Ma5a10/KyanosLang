@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "compiler/kyanos_ast",
+    "compiler/kyanos_diag",
     "compiler/kyanos_lexer",
     "compiler/kyanos_parse",
     "compiler/kyanos_sema",
@@ -13,12 +14,13 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-authors = ["KyanosLang Contributors"]
-license = "MIT OR Apache-2.0"
+authors = ["Ma5a10"]
+license = "MPL-2.0"
 
 [workspace.dependencies]
 # Internal crates
 kyanos_ast = { path = "compiler/kyanos_ast" }
+kyanos_diag = { path = "compiler/kyanos_diag" }
 kyanos_lexer = { path = "compiler/kyanos_lexer" }
 kyanos_parse = { path = "compiler/kyanos_parse" }
 kyanos_sema = { path = "compiler/kyanos_sema" }

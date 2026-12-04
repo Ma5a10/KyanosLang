@@ -9,7 +9,8 @@
 use std::fmt;
 
 use kyanos_ast::Span;
-use kyanos_lexer::TokenKind;
+use kyanos_diag::{Diagnostic, FileId};
+use kyanos_lexer::{TokenKind, LEX_ERROR_CODE};
 
 /// Convenience result alias used by parser routines.
 pub type ParseResult<T> = Result<T, ParseError>;
@@ -35,6 +36,24 @@ pub enum ParseErrorKind {
     RecursionLimitExceeded,
     /// General contextual syntax error.
     SyntaxError(String),
+}
+
+impl ParseErrorKind {
+    /// Returns the unified diagnostic error code for this syntax error category.
+    #[inline]
+    pub const fn error_code(&self) -> &'static str {
+        match self {
+            Self::LexerError(_) => LEX_ERROR_CODE,
+            Self::UnexpectedToken { .. } => "E0101",
+            Self::UnexpectedEof { .. } => "E0102",
+            Self::ExpectedEos { .. } => "E0103",
+            Self::InvalidLiteral(_) => "E0104",
+            Self::InvalidAssignmentTarget => "E0105",
+            Self::MissingInitializer => "E0106",
+            Self::RecursionLimitExceeded => "E0107",
+            Self::SyntaxError(_) => "E0108",
+        }
+    }
 }
 
 /// Heap-allocated payload for [`ParseError`] to keep stack frames compact.
@@ -160,6 +179,37 @@ impl ParseError {
             span,
             format!("Maximum syntax recursion depth ({}) exceeded", max_depth),
         )
+    }
+
+    /// Returns the unified diagnostic error code for this parse error.
+    #[inline]
+    pub fn code(&self) -> &'static str {
+        self.kind().error_code()
+    }
+
+    /// Converts this parse error into a [`Diagnostic`] attached to `file_id`.
+    pub fn to_diagnostic(&self, file_id: FileId) -> Diagnostic {
+        let mut diag = Diagnostic::error(self.message())
+            .with_code(self.code())
+            .with_primary_span(file_id, self.span());
+        if let Some(hint) = self.hint() {
+            diag = diag.with_hint(hint);
+        }
+        diag
+    }
+}
+
+impl From<ParseError> for Diagnostic {
+    #[inline]
+    fn from(err: ParseError) -> Self {
+        err.to_diagnostic(FileId::DUMMY)
+    }
+}
+
+impl From<&ParseError> for Diagnostic {
+    #[inline]
+    fn from(err: &ParseError) -> Self {
+        err.to_diagnostic(FileId::DUMMY)
     }
 }
 

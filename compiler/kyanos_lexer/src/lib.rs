@@ -8,7 +8,9 @@
 /// reference design/kyanos_lex_grammar.g4
 use kyanos_ast::Span;
 
+pub mod error;
 pub mod token;
+pub use error::{LexError, LEX_ERROR_CODE};
 pub use token::{Token, TokenKind};
 
 /// Maximum allowed nesting depth for template string interpolations (`${ `...` }`).
@@ -264,6 +266,11 @@ impl<'a> Lexer<'a> {
     // next_token returns the next token or an error message.
     pub fn next_token(&mut self) -> Result<Token, String> {
         self.next_token_with_span().map_err(|(msg, _)| msg)
+    }
+
+    /// Scans the next token, returning a structured [`LexError`] compatible with `kyanos_diag`.
+    pub fn next_token_diag(&mut self) -> Result<Token, LexError> {
+        self.next_token_with_span().map_err(LexError::from)
     }
 
     /// scan token kind

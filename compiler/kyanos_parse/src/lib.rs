@@ -20,6 +20,7 @@ pub mod types;
 use std::collections::HashSet;
 
 use kyanos_ast::{Expr, NodeId, Program, Span};
+use kyanos_diag::{Diagnostic, DiagnosticBag, FileId};
 use kyanos_lexer::{Token, TokenKind};
 
 pub use error::{ParseError, ParseErrorKind, ParseResult};
@@ -102,6 +103,19 @@ impl ParseOutput {
     /// Returns `true` if any lexical or syntax error was recorded.
     pub fn has_errors(&self) -> bool {
         !self.errors.is_empty()
+    }
+
+    /// Converts all recorded errors into [`Diagnostic`] values attached to `file_id`.
+    pub fn to_diagnostics(&self, file_id: FileId) -> Vec<Diagnostic> {
+        self.errors
+            .iter()
+            .map(|err| err.to_diagnostic(file_id))
+            .collect()
+    }
+
+    /// Pushes all recorded errors into `bag` as [`Diagnostic`] values attached to `file_id`.
+    pub fn push_diagnostics_into(&self, file_id: FileId, bag: &mut DiagnosticBag) {
+        bag.extend(self.errors.iter().map(|err| err.to_diagnostic(file_id)));
     }
 }
 

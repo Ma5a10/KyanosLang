@@ -8,6 +8,7 @@ version = "0.1.0"
 dependencies = [
  "kyanos_ast",
  "kyanos_codegen_llvm",
+ "kyanos_diag",
  "kyanos_lexer",
  "kyanos_parse",
  "kyanos_sema",
@@ -26,11 +27,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "kyanos_diag"
+version = "0.1.0"
+dependencies = [
+ "kyanos_ast",
+]
+
+[[package]]
 name = "kyanos_driver"
 version = "0.1.0"
 dependencies = [
  "kyanos_ast",
  "kyanos_codegen_llvm",
+ "kyanos_diag",
  "kyanos_lexer",
  "kyanos_parse",
  "kyanos_sema",
@@ -41,6 +50,7 @@ name = "kyanos_lexer"
 version = "0.1.0"
 dependencies = [
  "kyanos_ast",
+ "kyanos_diag",
  "unicode-ident",
 ]
 
@@ -49,6 +59,7 @@ name = "kyanos_parse"
 version = "0.1.0"
 dependencies = [
  "kyanos_ast",
+ "kyanos_diag",
  "kyanos_lexer",
 ]
 
@@ -57,6 +68,7 @@ name = "kyanos_sema"
 version = "0.1.0"
 dependencies = [
  "kyanos_ast",
+ "kyanos_diag",
 ]
 
 [[package]]

@@ -7,4 +7,5 @@ license.workspace = true
 
 [dependencies]
 kyanos_ast = { workspace = true }
+kyanos_diag = { workspace = true }
 kyanos_lexer = { workspace = true }

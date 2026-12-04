@@ -9,4 +9,5 @@ license.workspace = true
 
 [dependencies]
 kyanos_ast = { workspace = true }
+kyanos_diag = { workspace = true }
 unicode-ident = "1.0.27"

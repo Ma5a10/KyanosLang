@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 kyanos_ast = { workspace = true }
+kyanos_diag = { workspace = true }
 kyanos_lexer = { workspace = true }
 kyanos_parse = { workspace = true }
 kyanos_sema = { workspace = true }
