@@ -160,3 +160,10 @@ cargo build --release
 ## 📄 License
 
 * Mozilla Public License 2.0
+
+---
+
+## ⚠️ Warning !!
+
+1. Developed with the assistance of AI. If you view AI support as a risk, recommend turn back from this page now.
+2. The author is not well in English. In accordance with a personal beliefs, source code comments and the README file are written in English with the assistance of AI.
