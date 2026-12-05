@@ -6,8 +6,11 @@ This crate provides integration and unit tests for the Kyanos compiler crates (`
 
 - `src/lib.rs`: Common test utilities and helper functions (e.g. `tokenize`).
 - `tests/`: Integration test suites.
+  - `ast_test.rs`: AST node and type representation tests.
+  - `diag_test.rs`: Shared diagnostic infrastructure and rendering tests.
   - `lexer_test.rs`: Lexer tests.
-  - Future test files can be added here (e.g., `parser_test.rs`, `sema_test.rs`).
+  - `parser_test.rs`: Parser tests.
+  - `sema_tests/`: Semantic analysis (`kyanos_sema`) test suite (`main.rs` + feature-specific test modules).
 
 ## Running Tests
 

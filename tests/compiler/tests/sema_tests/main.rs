@@ -1,0 +1,16 @@
+// Copyright (c) 2026 ma5a10
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Integration and unit test suite entry point for `kyanos_sema`.
+//!
+//! All semantic analysis tests live under `tests/compiler/tests/sema_tests/`.
+
+mod diagnostic_test;
+mod model_test;
+mod prelude_test;
+mod sema_core_test;
+mod symbol_test;
+mod types_test;
