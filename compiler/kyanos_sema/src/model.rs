@@ -263,6 +263,24 @@ impl SemanticModel {
         self.modules.get_mut(id.as_usize())
     }
 
+    /// Splits disjoint mutable borrows of the shared tables and a single target [`ModuleSema`].
+    #[inline]
+    pub(crate) fn split_mut_with_module(
+        &mut self,
+        id: ModuleId,
+    ) -> Option<(
+        &mut TypeInterner,
+        &mut SymbolTable,
+        &PreludeSymbols,
+        &mut ModuleSema,
+    )> {
+        if id.is_dummy() || id.is_prelude() {
+            return None;
+        }
+        let module = self.modules.get_mut(id.as_usize())?;
+        Some((&mut self.types, &mut self.symbols, &self.prelude, module))
+    }
+
     /// Returns a slice of all user modules registered in this model.
     #[inline]
     pub fn modules(&self) -> &[ModuleSema] {

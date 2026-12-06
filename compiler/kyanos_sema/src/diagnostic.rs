@@ -30,6 +30,7 @@ pub enum SemaErrorCode {
     InaccessibleMember,
     UndefinedMember,
     InvalidSelfOrSuper,
+    InvalidDeclaration,
 
     // E2xxx: Type Resolution, Inference & Subtyping
     TypeMismatch,
@@ -85,6 +86,7 @@ impl SemaErrorCode {
             Self::InaccessibleMember => "E1005",
             Self::UndefinedMember => "E1006",
             Self::InvalidSelfOrSuper => "E1007",
+            Self::InvalidDeclaration => "E1008",
 
             Self::TypeMismatch => "E2001",
             Self::CyclicTypeAlias => "E2002",
@@ -204,4 +206,119 @@ pub fn type_mismatch(file_id: FileId, span: Span, expected: &str, found: &str) -
         span,
         format!("expected `{}`, found `{}`", expected, found),
     )
+}
+
+/// Builds a duplicate member error (`E1004`) pointing to both the redeclaration and prior member.
+pub fn duplicate_member(
+    file_id: FileId,
+    span: Span,
+    owner_name: &str,
+    member_name: &str,
+    prev_file_id: FileId,
+    prev_span: Span,
+) -> Diagnostic {
+    let mut diag = Diagnostic::error(format!(
+        "Duplicate member `{}` in `{}`",
+        member_name, owner_name
+    ))
+    .with_code(SemaErrorCode::DuplicateMember.as_str())
+    .with_primary_label(file_id, span, format!("`{}` redeclared here", member_name));
+    if !prev_span.is_dummy() {
+        diag = diag.with_secondary_label(
+            prev_file_id,
+            prev_span,
+            format!("previous declaration of `{}` is here", member_name),
+        );
+    }
+    diag
+}
+
+/// Builds a missing type annotation error (`E2007`).
+pub fn missing_type_annotation(file_id: FileId, span: Span, subject: &str) -> Diagnostic {
+    Diagnostic::error(format!("Missing type annotation for {}", subject))
+        .with_code(SemaErrorCode::MissingTypeAnnotation.as_str())
+        .with_primary_label(file_id, span, "explicit type annotation is required here")
+}
+
+/// Builds a cyclic type alias error (`E2002`).
+pub fn cyclic_type_alias(file_id: FileId, span: Span, cycle_desc: &str) -> Diagnostic {
+    Diagnostic::error(format!("Cyclic type alias detected: {}", cycle_desc))
+        .with_code(SemaErrorCode::CyclicTypeAlias.as_str())
+        .with_primary_label(file_id, span, "cyclic type alias")
+        .with_hint("Use a nominal `class`, `struct`, `interface`, or `enum` for recursive types.")
+}
+
+/// Builds a cyclic inheritance error (`E2003`).
+pub fn cyclic_inheritance(file_id: FileId, span: Span, cycle_desc: &str) -> Diagnostic {
+    Diagnostic::error(format!("Cyclic inheritance detected: {}", cycle_desc))
+        .with_code(SemaErrorCode::CyclicInheritance.as_str())
+        .with_primary_label(file_id, span, "inheritance cycle involves this type")
+}
+
+/// Builds a recursive value-type error (`E2004`).
+pub fn recursive_value_type(
+    file_id: FileId,
+    span: Span,
+    type_name: &str,
+    detail: &str,
+) -> Diagnostic {
+    Diagnostic::error(format!(
+        "Recursive value type `{}` has infinite size: {}",
+        type_name, detail
+    ))
+    .with_code(SemaErrorCode::RecursiveValueType.as_str())
+    .with_primary_label(file_id, span, "recursive inline value containment here")
+    .with_hint(
+        "Break the cycle with a `class`, raw pointer (`*T`), dynamic array (`T[]`), or `Box<T>`.",
+    )
+}
+
+/// Builds a generic argument / type parameter error (`E2009`).
+pub fn generic_argument_error(
+    file_id: FileId,
+    span: Span,
+    message: impl Into<String>,
+) -> Diagnostic {
+    Diagnostic::error(message)
+        .with_code(SemaErrorCode::GenericArgumentError.as_str())
+        .with_primary_label(file_id, span, "invalid generic type arguments")
+}
+
+/// Builds an invalid fixed-length array size error (`E2012`).
+pub fn invalid_fixed_array_size(
+    file_id: FileId,
+    span: Span,
+    message: impl Into<String>,
+) -> Diagnostic {
+    Diagnostic::error(message)
+        .with_code(SemaErrorCode::InvalidFixedArraySize.as_str())
+        .with_primary_label(file_id, span, "invalid fixed-length array size")
+}
+
+/// Builds an invalid `this` / `Self` / `super` usage error (`E1007`).
+pub fn invalid_self_or_super(
+    file_id: FileId,
+    span: Span,
+    message: impl Into<String>,
+) -> Diagnostic {
+    Diagnostic::error(message)
+        .with_code(SemaErrorCode::InvalidSelfOrSuper.as_str())
+        .with_primary_label(file_id, span, "invalid `Self`/`this` type usage")
+}
+
+/// Builds an invalid declaration or modifier error (`E1008`).
+pub fn invalid_declaration(file_id: FileId, span: Span, message: impl Into<String>) -> Diagnostic {
+    Diagnostic::error(message)
+        .with_code(SemaErrorCode::InvalidDeclaration.as_str())
+        .with_primary_span(file_id, span)
+}
+
+/// Builds an unresolved import/export symbol error (`E5003`).
+pub fn unresolved_import_export(file_id: FileId, span: Span, name: &str) -> Diagnostic {
+    Diagnostic::error(format!(
+        "Cannot find exported symbol `{}` in this module",
+        name
+    ))
+    .with_code(SemaErrorCode::UnresolvedImportExport.as_str())
+    .with_primary_label(file_id, span, "not declared in this module")
 }

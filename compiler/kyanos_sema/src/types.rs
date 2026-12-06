@@ -354,6 +354,8 @@ pub enum Ty {
     },
     /// Generic type parameter (`T`).
     TypeParam { symbol: SymbolId, index: u32 },
+    /// Polymorphic `Self` / `this` type within an `interface` definition.
+    SelfType,
     /// Unconstrained integer literal (`{integer}`) prior to reverse inference or `double` fallback.
     IntLiteral(InferVarId),
     /// General local type inference variable (`?T`).
@@ -386,6 +388,7 @@ pub struct TypeInterner {
     rawptr_id: TyId,
     void_id: TyId,
     never_id: TyId,
+    self_type_id: TyId,
 }
 
 impl TypeInterner {
@@ -420,6 +423,7 @@ impl TypeInterner {
         let rawptr_id = pre_intern(Ty::Primitive(PrimitiveTy::Rawptr));
         let void_id = pre_intern(Ty::Primitive(PrimitiveTy::Void));
         let never_id = pre_intern(Ty::Primitive(PrimitiveTy::Never));
+        let self_type_id = pre_intern(Ty::SelfType);
 
         Self {
             types,
@@ -443,6 +447,7 @@ impl TypeInterner {
             rawptr_id,
             void_id,
             never_id,
+            self_type_id,
         }
     }
 
@@ -577,6 +582,12 @@ impl TypeInterner {
     #[inline]
     pub const fn never(&self) -> TyId {
         self.never_id
+    }
+
+    /// Returns the pre-interned [`TyId`] for `Ty::SelfType` (`Self` / `this` in interfaces).
+    #[inline]
+    pub const fn self_type(&self) -> TyId {
+        self.self_type_id
     }
 
     /// Returns the pre-interned [`TyId`] for a [`PrimitiveTy`].
@@ -798,6 +809,7 @@ impl TypeInterner {
                 }
             }
             Ty::TypeParam { symbol, .. } => symbols.get(*symbol).name.clone(),
+            Ty::SelfType => "Self".to_string(),
             Ty::IntLiteral(_) => "{integer}".to_string(),
             Ty::TypeVar(var) => format!("?T{}", var.as_u32()),
             Ty::Error => "<error>".to_string(),

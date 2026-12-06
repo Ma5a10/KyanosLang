@@ -6,9 +6,11 @@
 
 //! Semantic analysis, bidirectional local type inference, and symbol resolution for Kyanos.
 
+pub mod collect;
 pub mod diagnostic;
 pub mod model;
 pub mod prelude;
+pub mod resolve;
 pub mod symbol;
 pub mod types;
 
@@ -158,10 +160,25 @@ impl SemanticAnalyzer {
 
     /// Analyzes a parsed single-file [`Program`] associated with `file_id`.
     pub fn analyze_program(mut self, program: &Program, file_id: FileId) -> SemaOutput {
-        let _entry_module = self.model.add_module(file_id, "<main>");
-        // Phase 2+: Run Pass 1 (name collection), Pass 2 (type/signature resolution),
-        // Pass 3 (bidirectional type inference & checking), and Pass 4 (flow & safety checks).
-        let _ = program;
+        let entry_module = self.model.add_module(file_id, "<main>");
+        let collected = collect::collect_module(
+            &mut self.model,
+            &mut self.diagnostics,
+            entry_module,
+            file_id,
+            program,
+        );
+        resolve::resolve_module(
+            &mut self.model,
+            &mut self.diagnostics,
+            entry_module,
+            file_id,
+            program,
+            &collected,
+            self.options,
+        );
+        // Phase 3+: Run Pass 3 (bidirectional type inference & checking)
+        // and Pass 4 (flow & safety checks).
 
         SemaOutput {
             model: self.model,

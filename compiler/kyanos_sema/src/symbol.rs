@@ -211,6 +211,7 @@ pub enum SymbolKind {
         type_params: Vec<SymbolId>,
         member_scope: ScopeId,
         implements: Vec<TyId>,
+        constructor: Option<SymbolId>,
     },
     /// Heap-allocated ORC-managed `class`.
     Class {
@@ -225,6 +226,7 @@ pub enum SymbolKind {
         type_params: Vec<SymbolId>,
         member_scope: ScopeId,
         extends: Vec<TyId>,
+        index_signatures: Vec<(PrimitiveTy, TyId)>,
     },
     /// Tagged union / ADT or numeric `enum`.
     Enum {
