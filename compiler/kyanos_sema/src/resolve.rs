@@ -34,9 +34,15 @@ use crate::{PointerWidth, SemaErrorCode, SemaOptions};
 
 /// Context for resolving `Self` / `this` type annotations inside a nominal type declaration.
 #[derive(Debug, Clone, Copy)]
-struct OwnerTypeCtx {
-    is_interface: bool,
-    self_ty: TyId,
+pub(crate) struct OwnerTypeCtx {
+    pub(crate) is_interface: bool,
+    pub(crate) self_ty: TyId,
+}
+
+/// Metadata preserved from Pass 2 for Pass 3 constant-expression and type-annotation resolution.
+#[derive(Debug, Default)]
+pub(crate) struct ResolvedModule<'a> {
+    pub(crate) const_exprs: HashMap<SymbolId, &'a Expr>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,17 +67,17 @@ enum ConstEvalError {
 }
 
 /// Executes Pass 2 over `program`, resolving types, signatures, inheritance, and value recursion.
-pub(crate) fn resolve_module(
+pub(crate) fn resolve_module<'a>(
     model: &mut SemanticModel,
     diagnostics: &mut DiagnosticBag,
     module_id: ModuleId,
     file_id: FileId,
-    program: &Program,
+    program: &'a Program,
     collected: &CollectedModule,
     options: SemaOptions,
-) {
+) -> ResolvedModule<'a> {
     let Some((types, symbols, prelude, module)) = model.split_mut_with_module(module_id) else {
-        return;
+        return ResolvedModule::default();
     };
 
     let mut const_exprs: HashMap<SymbolId, &Expr> = HashMap::new();
@@ -125,7 +131,7 @@ pub(crate) fn resolve_module(
         options,
         file_id,
         root_scope,
-        const_exprs,
+        const_exprs: &const_exprs,
         const_eval_cache: HashMap::new(),
         const_eval_stack: Vec::new(),
         type_alias_decls,
@@ -135,6 +141,93 @@ pub(crate) fn resolve_module(
     };
 
     resolver.run(program);
+    ResolvedModule { const_exprs }
+}
+
+/// Resolves an AST `Type` node in Pass 3 using Pass 2's resolution and constant evaluation rules.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_type_in_scope<'a>(
+    types: &mut TypeInterner,
+    symbols: &mut SymbolTable,
+    prelude: &PreludeSymbols,
+    module: &mut ModuleSema,
+    diagnostics: &mut DiagnosticBag,
+    const_exprs: &HashMap<SymbolId, &'a Expr>,
+    options: SemaOptions,
+    file_id: FileId,
+    root_scope: ScopeId,
+    ast_ty: &Type,
+    scope: ScopeId,
+    owner_ctx: Option<OwnerTypeCtx>,
+) -> TyId {
+    let dummy_collected = CollectedModule::default();
+    let mut resolver = Resolver {
+        types,
+        symbols,
+        prelude,
+        module,
+        diagnostics,
+        collected: &dummy_collected,
+        options,
+        file_id,
+        root_scope,
+        const_exprs,
+        const_eval_cache: HashMap::new(),
+        const_eval_stack: Vec::new(),
+        type_alias_decls: HashMap::new(),
+        type_alias_states: HashMap::new(),
+        type_alias_stack: Vec::new(),
+        reported_alias_cycles: HashSet::new(),
+    };
+    resolver.resolve_type(ast_ty, scope, owner_ctx)
+}
+
+/// Resolves generic type arguments in Pass 3 against `type_params`, filling defaults.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_type_args_in_scope<'a>(
+    types: &mut TypeInterner,
+    symbols: &mut SymbolTable,
+    prelude: &PreludeSymbols,
+    module: &mut ModuleSema,
+    diagnostics: &mut DiagnosticBag,
+    const_exprs: &HashMap<SymbolId, &'a Expr>,
+    options: SemaOptions,
+    file_id: FileId,
+    root_scope: ScopeId,
+    target_name: &str,
+    type_params: &[SymbolId],
+    ast_args: Option<&[Type]>,
+    err_span: Span,
+    scope: ScopeId,
+    owner_ctx: Option<OwnerTypeCtx>,
+) -> Vec<TyId> {
+    let dummy_collected = CollectedModule::default();
+    let mut resolver = Resolver {
+        types,
+        symbols,
+        prelude,
+        module,
+        diagnostics,
+        collected: &dummy_collected,
+        options,
+        file_id,
+        root_scope,
+        const_exprs,
+        const_eval_cache: HashMap::new(),
+        const_eval_stack: Vec::new(),
+        type_alias_decls: HashMap::new(),
+        type_alias_states: HashMap::new(),
+        type_alias_stack: Vec::new(),
+        reported_alias_cycles: HashSet::new(),
+    };
+    resolver.resolve_type_args(
+        target_name,
+        type_params,
+        ast_args,
+        err_span,
+        scope,
+        owner_ctx,
+    )
 }
 
 /// Indexes `type` aliases and top-level `const` initializers from a declaration for Pass 2 lookup.
@@ -164,7 +257,7 @@ fn collect_ast_lookup_decl<'a>(
     }
 }
 
-struct Resolver<'a> {
+struct Resolver<'a, 'b> {
     types: &'a mut TypeInterner,
     symbols: &'a mut SymbolTable,
     prelude: &'a PreludeSymbols,
@@ -174,16 +267,16 @@ struct Resolver<'a> {
     options: SemaOptions,
     file_id: FileId,
     root_scope: ScopeId,
-    const_exprs: HashMap<SymbolId, &'a Expr>,
+    const_exprs: &'a HashMap<SymbolId, &'b Expr>,
     const_eval_cache: HashMap<SymbolId, Result<i128, ConstEvalError>>,
     const_eval_stack: Vec<SymbolId>,
-    type_alias_decls: HashMap<SymbolId, &'a TypeAliasDecl>,
+    type_alias_decls: HashMap<SymbolId, &'b TypeAliasDecl>,
     type_alias_states: HashMap<SymbolId, AliasState>,
     type_alias_stack: Vec<SymbolId>,
     reported_alias_cycles: HashSet<SymbolId>,
 }
 
-impl<'a> Resolver<'a> {
+impl<'a, 'b> Resolver<'a, 'b> {
     /// Runs all Pass 2 resolution and validation stages sequentially over `program`.
     fn run(&mut self, program: &Program) {
         // Stage 2.1: Initialize self types on all collected nominal types and type parameters.
@@ -3094,7 +3187,7 @@ fn ty_depth(types: &TypeInterner, ty_id: TyId, depth: usize) -> usize {
 }
 
 /// Returns the inclusive `(min, max)` integer bounds for `prim` under `pointer_width`.
-fn int_range(prim: PrimitiveTy, pointer_width: PointerWidth) -> (i128, i128) {
+pub(crate) fn int_range(prim: PrimitiveTy, pointer_width: PointerWidth) -> (i128, i128) {
     match prim {
         PrimitiveTy::I8 => (i8::MIN as i128, i8::MAX as i128),
         PrimitiveTy::I16 => (i16::MIN as i128, i16::MAX as i128),

@@ -8,8 +8,10 @@
 //!
 //! All semantic analysis tests live under `tests/compiler/tests/sema_tests/`.
 
+mod check_core_test;
 mod collect_test;
 mod diagnostic_test;
+mod infer_test;
 mod model_test;
 mod prelude_test;
 mod resolve_test;

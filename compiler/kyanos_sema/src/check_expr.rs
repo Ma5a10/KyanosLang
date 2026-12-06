@@ -1,0 +1,2502 @@
+// Copyright (c) 2026 ma5a10
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Pass 3 (expressions): bidirectional expression type synthesis and contextual checking.
+
+use std::collections::HashSet;
+
+use kyanos_ast::{
+    Argument, ArrayElement, AssignOp, BinaryOp, Expr, ExprKind, LiteralKind, MemberProperty,
+    PostfixUnaryOp, PrefixUnaryOp, SizeofTarget, Span, StructFieldInit, StructInstantiationExpr,
+    TemplateStringPart,
+};
+
+use crate::check_stmt::Pass3Checker;
+use crate::diagnostic;
+use crate::model::Resolution;
+use crate::resolve::{resolve_type_args_in_scope, substitute_type};
+use crate::subtype::{self, CastCheck};
+use crate::symbol::{BindingKind, SymbolId, SymbolKind};
+use crate::types::{FunctionTy, PrimitiveTy, Ty, TyId};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LvalueError {
+    NotAssignable,
+    Immutable(&'static str),
+}
+
+impl<'a, 'ast> Pass3Checker<'a, 'ast> {
+    /// Checks `expr` under an expected contextual type `expected`, returning its resolved type.
+    pub(crate) fn check_expr(&mut self, expr: &'ast Expr, expected: TyId) -> TyId {
+        let expected = self.state.infer.resolve_shallow(self.types, expected);
+        if expected.is_dummy() || self.types.is_error(expected) {
+            return self.synth_expr(expr);
+        }
+
+        // Negative integer literal `-N` checked as a single signed literal under `expected`.
+        if let ExprKind::UnaryPrefix {
+            op: PrefixUnaryOp::Minus,
+            target,
+        } = &expr.kind
+        {
+            if let ExprKind::Literal(lit) = &target.kind {
+                if let LiteralKind::Integer(int_lit) = &lit.kind {
+                    if let Some(neg_val) = (int_lit.value as i128).checked_neg() {
+                        let lit_ty = self
+                            .state
+                            .infer
+                            .fresh_int_literal(self.types, neg_val, expr.span, expr.id);
+                        self.record_node_type(target.id, lit_ty);
+                        self.record_node_type(expr.id, lit_ty);
+                        self.state.infer.check_assignable(
+                            self.types,
+                            self.symbols,
+                            self.prelude,
+                            self.diagnostics,
+                            self.file_id,
+                            self.options.pointer_width,
+                            lit_ty,
+                            expected,
+                            expr.span,
+                        );
+                        return self.state.infer.resolve_shallow(self.types, lit_ty);
+                    }
+                }
+            }
+        }
+
+        match &expr.kind {
+            ExprKind::Literal(lit) => match &lit.kind {
+                LiteralKind::Integer(int_lit) => {
+                    let lit_ty = self.state.infer.fresh_int_literal(
+                        self.types,
+                        int_lit.value as i128,
+                        expr.span,
+                        expr.id,
+                    );
+                    self.record_node_type(expr.id, lit_ty);
+                    self.state.infer.check_assignable(
+                        self.types,
+                        self.symbols,
+                        self.prelude,
+                        self.diagnostics,
+                        self.file_id,
+                        self.options.pointer_width,
+                        lit_ty,
+                        expected,
+                        expr.span,
+                    );
+                    self.state.infer.resolve_shallow(self.types, lit_ty)
+                }
+                LiteralKind::Float(_) => {
+                    let ty = if expected == self.types.f32() {
+                        self.types.f32()
+                    } else {
+                        self.types.f64()
+                    };
+                    self.record_node_type(expr.id, ty);
+                    self.state.infer.check_assignable(
+                        self.types,
+                        self.symbols,
+                        self.prelude,
+                        self.diagnostics,
+                        self.file_id,
+                        self.options.pointer_width,
+                        ty,
+                        expected,
+                        expr.span,
+                    );
+                    ty
+                }
+                LiteralKind::Null => {
+                    let accepts_null = self.prelude.as_option(self.types, expected).is_some()
+                        || matches!(
+                            self.types.get(expected),
+                            Ty::Pointer { .. } | Ty::Primitive(PrimitiveTy::Rawptr)
+                        );
+                    let ty = if accepts_null {
+                        expected
+                    } else {
+                        let exp_str = self.types.format_ty(expected, self.symbols);
+                        self.diagnostics.push(diagnostic::type_mismatch(
+                            self.file_id,
+                            expr.span,
+                            &exp_str,
+                            "null",
+                        ));
+                        self.types.error()
+                    };
+                    self.record_node_type(expr.id, ty)
+                }
+                _ => {
+                    let found = self.synth_expr(expr);
+                    self.state.infer.check_assignable(
+                        self.types,
+                        self.symbols,
+                        self.prelude,
+                        self.diagnostics,
+                        self.file_id,
+                        self.options.pointer_width,
+                        found,
+                        expected,
+                        expr.span,
+                    );
+                    found
+                }
+            },
+            ExprKind::Parenthesized(inner) => {
+                let ty = self.check_expr(inner, expected);
+                self.record_node_type(expr.id, ty)
+            }
+            ExprKind::Array(elems) => self.check_array_literal(expr, elems, Some(expected)),
+            ExprKind::Ternary {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
+                let bool_ty = self.types.bool();
+                self.check_expr(condition, bool_ty);
+                let t1 = self.check_expr(then_expr, expected);
+                let _t2 = self.check_expr(else_expr, expected);
+                let ty = if self.types.is_error(t1) {
+                    self.types.error()
+                } else {
+                    expected
+                };
+                self.record_node_type(expr.id, ty)
+            }
+            ExprKind::UnaryPrefix {
+                op: PrefixUnaryOp::AddressOf,
+                target,
+            } => {
+                if matches!(
+                    self.types.get(expected),
+                    Ty::Pointer { .. } | Ty::Reference { .. }
+                ) {
+                    self.check_address_of(expr, target, Some(expected))
+                } else {
+                    let found = self.synth_expr(expr);
+                    self.state.infer.check_assignable(
+                        self.types,
+                        self.symbols,
+                        self.prelude,
+                        self.diagnostics,
+                        self.file_id,
+                        self.options.pointer_width,
+                        found,
+                        expected,
+                        expr.span,
+                    );
+                    found
+                }
+            }
+            _ => {
+                let found = self.synth_expr(expr);
+                self.state.infer.check_assignable(
+                    self.types,
+                    self.symbols,
+                    self.prelude,
+                    self.diagnostics,
+                    self.file_id,
+                    self.options.pointer_width,
+                    found,
+                    expected,
+                    expr.span,
+                );
+                found
+            }
+        }
+    }
+
+    /// Synthesizes the semantic type of `expr` bottom-up and records it on `expr.id`.
+    pub(crate) fn synth_expr(&mut self, expr: &'ast Expr) -> TyId {
+        let ty = match &expr.kind {
+            ExprKind::Literal(lit) => match &lit.kind {
+                LiteralKind::Unit => self.types.void(),
+                LiteralKind::Integer(int_lit) => self.state.infer.fresh_int_literal(
+                    self.types,
+                    int_lit.value as i128,
+                    expr.span,
+                    expr.id,
+                ),
+                LiteralKind::Float(_) => self.types.f64(),
+                LiteralKind::String(_) => self.types.string(),
+                LiteralKind::CString(_) => {
+                    let u8_ty = self.types.u8();
+                    self.types.intern_pointer(u8_ty, true)
+                }
+                LiteralKind::Char(_) => self.types.char(),
+                LiteralKind::Bool(_) => self.types.bool(),
+                LiteralKind::Null => {
+                    self.diagnostics
+                        .push(diagnostic::cannot_infer_without_context(
+                        self.file_id,
+                        expr.span,
+                        "Cannot infer type for `null` without an explicit `T?` or pointer context",
+                    ));
+                    self.types.error()
+                }
+                LiteralKind::BigInt(_) => self.types.error(),
+            },
+            ExprKind::Ident(ident) => self.synth_ident(expr, ident),
+            ExprKind::This => {
+                if let Some(owner) = self.state.owner_type {
+                    if owner.is_static {
+                        self.diagnostics.push(diagnostic::invalid_self_or_super(
+                            self.file_id,
+                            expr.span,
+                            "`this` cannot be used inside a `static` method or accessor",
+                        ));
+                        self.types.error()
+                    } else {
+                        owner.self_ty
+                    }
+                } else {
+                    self.diagnostics.push(diagnostic::invalid_self_or_super(
+                        self.file_id,
+                        expr.span,
+                        "`this` can only be used inside an instance method, constructor, or accessor",
+                    ));
+                    self.types.error()
+                }
+            }
+            ExprKind::Super => {
+                self.diagnostics.push(diagnostic::invalid_self_or_super(
+                    self.file_id,
+                    expr.span,
+                    "`super` can only be used as a constructor call `super(...)` or member prefix `super.member`",
+                ));
+                self.types.error()
+            }
+            ExprKind::Parenthesized(inner) => self.synth_expr(inner),
+            ExprKind::Sequence(exprs) => {
+                let mut last = self.types.void();
+                for e in exprs {
+                    last = self.synth_expr(e);
+                }
+                last
+            }
+            ExprKind::Array(elems) => self.check_array_literal(expr, elems, None),
+            ExprKind::StructInstantiation(si) => self.synth_struct_instantiation(expr, si),
+            ExprKind::TemplateString(parts) => self.synth_template_string(parts),
+            ExprKind::UnaryPrefix { op, target } => self.synth_unary_prefix(expr, *op, target),
+            ExprKind::UnaryPostfix { op, target } => self.synth_unary_postfix(expr, *op, target),
+            ExprKind::Binary { op, left, right } => self.synth_binary(expr, *op, left, right),
+            ExprKind::Assign { op, target, value } => self.synth_assign(expr, *op, target, value),
+            ExprKind::Ternary {
+                condition,
+                then_expr,
+                else_expr,
+            } => self.synth_ternary(expr, condition, then_expr, else_expr),
+            ExprKind::Cast {
+                expr: inner,
+                ty: ast_ty,
+            } => self.synth_cast(expr, inner, ast_ty),
+            ExprKind::TypeTest {
+                expr: inner,
+                ty: ast_ty,
+            } => {
+                self.synth_expr(inner);
+                let _target_ty = self.resolve_ast_type(ast_ty);
+                self.types.bool()
+            }
+            ExprKind::Sizeof(target) => {
+                match target {
+                    SizeofTarget::Type(ast_ty) => {
+                        self.resolve_ast_type(ast_ty);
+                    }
+                    SizeofTarget::Expr(inner) => {
+                        self.synth_expr(inner);
+                    }
+                }
+                self.types.usize()
+            }
+            ExprKind::Member {
+                target,
+                property,
+                is_optional,
+            } => {
+                if *is_optional {
+                    self.types.error()
+                } else {
+                    self.synth_member(expr, target, property)
+                }
+            }
+            ExprKind::Index {
+                target,
+                index,
+                is_optional,
+            } => {
+                if *is_optional {
+                    self.types.error()
+                } else {
+                    self.synth_index(expr, target, index)
+                }
+            }
+            ExprKind::Call {
+                callee,
+                type_arguments,
+                args,
+            } => self.synth_call(expr, callee, type_arguments.as_deref(), args),
+            ExprKind::New {
+                callee,
+                type_arguments,
+                args,
+            } => self.synth_new(expr, callee, type_arguments.as_deref(), args.as_deref()),
+            ExprKind::Unsafe(block) => {
+                self.check_block_stmts(block, true);
+                self.types.void()
+            }
+            // Phase 4-5 constructs: skip silently with `Ty::Error` so no false diagnostics appear.
+            ExprKind::Object(_)
+            | ExprKind::ArrowFunction(_)
+            | ExprKind::Switch { .. }
+            | ExprKind::PredefinedTypeMember { .. }
+            | ExprKind::Error => self.types.error(),
+        };
+
+        self.record_node_type(expr.id, ty)
+    }
+
+    /// Resolves a standalone identifier expression and triggers on-demand inference if needed.
+    fn synth_ident(&mut self, expr: &'ast Expr, ident: &kyanos_ast::Ident) -> TyId {
+        let Some(sym_id) = self
+            .symbols
+            .lookup(self.state.current_scope, ident.as_str())
+        else {
+            self.diagnostics.push(diagnostic::undefined_symbol(
+                self.file_id,
+                ident.span,
+                ident.as_str(),
+            ));
+            self.module.set_resolution(expr.id, Resolution::Error);
+            return self.types.error();
+        };
+
+        self.module.set_span_symbol(ident.span, sym_id);
+        let kind = self.symbols.get(sym_id).kind.clone();
+        match kind {
+            SymbolKind::EnumVariant { .. } => {
+                self.module
+                    .set_resolution(expr.id, Resolution::EnumVariant(sym_id));
+                self.symbols
+                    .get(sym_id)
+                    .ty
+                    .unwrap_or_else(|| self.types.error())
+            }
+            SymbolKind::Function { .. } => {
+                self.module
+                    .set_resolution(expr.id, Resolution::Symbol(sym_id));
+                self.ensure_fn_return_resolved(sym_id, expr.span);
+                self.symbols
+                    .get(sym_id)
+                    .ty
+                    .unwrap_or_else(|| self.types.error())
+            }
+            SymbolKind::Variable { .. } | SymbolKind::ExternVar { .. } => {
+                self.module
+                    .set_resolution(expr.id, Resolution::Symbol(sym_id));
+                let ty = self.ensure_var_or_field_typed(sym_id, ident.span);
+                self.state.infer.resolve_shallow(self.types, ty)
+            }
+            SymbolKind::Struct { .. }
+            | SymbolKind::Class { .. }
+            | SymbolKind::Interface { .. }
+            | SymbolKind::Enum { .. }
+            | SymbolKind::TypeAlias { .. } => {
+                self.module
+                    .set_resolution(expr.id, Resolution::Symbol(sym_id));
+                self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                    self.file_id,
+                    expr.span,
+                    format!(
+                        "Type `{}` cannot be used as a value expression",
+                        ident.as_str()
+                    ),
+                ));
+                self.types.error()
+            }
+            _ => {
+                self.module
+                    .set_resolution(expr.id, Resolution::Symbol(sym_id));
+                self.symbols
+                    .get(sym_id)
+                    .ty
+                    .unwrap_or_else(|| self.types.error())
+            }
+        }
+    }
+
+    /// Type-checks a prefix unary expression.
+    fn synth_unary_prefix(
+        &mut self,
+        expr: &'ast Expr,
+        op: PrefixUnaryOp,
+        target: &'ast Expr,
+    ) -> TyId {
+        match op {
+            PrefixUnaryOp::Minus => {
+                if let ExprKind::Literal(lit) = &target.kind {
+                    if let LiteralKind::Integer(int_lit) = &lit.kind {
+                        if let Some(neg_val) = (int_lit.value as i128).checked_neg() {
+                            let lit_ty = self
+                                .state
+                                .infer
+                                .fresh_int_literal(self.types, neg_val, expr.span, expr.id);
+                            self.record_node_type(target.id, lit_ty);
+                            return lit_ty;
+                        }
+                    }
+                }
+                let t = self.synth_expr(target);
+                let num_t = self.state.infer.require_numeric(
+                    self.types,
+                    self.symbols,
+                    self.diagnostics,
+                    self.file_id,
+                    t,
+                    expr.span,
+                    "unary `-`",
+                );
+                if let Ty::Primitive(p) = self.types.get(num_t) {
+                    if p.is_unsigned_int() {
+                        self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                            self.file_id,
+                            expr.span,
+                            format!(
+                                "Cannot apply unary `-` to unsigned integer type `{}`",
+                                p.canonical_name()
+                            ),
+                        ));
+                    }
+                }
+                num_t
+            }
+            PrefixUnaryOp::Plus => {
+                let t = self.synth_expr(target);
+                self.state.infer.require_numeric(
+                    self.types,
+                    self.symbols,
+                    self.diagnostics,
+                    self.file_id,
+                    t,
+                    expr.span,
+                    "unary `+`",
+                )
+            }
+            PrefixUnaryOp::Not => {
+                let bool_ty = self.types.bool();
+                self.check_expr(target, bool_ty);
+                bool_ty
+            }
+            PrefixUnaryOp::BitNot => {
+                let t = self.synth_expr(target);
+                self.state.infer.require_integer(
+                    self.types,
+                    self.symbols,
+                    self.diagnostics,
+                    self.file_id,
+                    t,
+                    expr.span,
+                    "bitwise `~`",
+                )
+            }
+            PrefixUnaryOp::PreInc | PrefixUnaryOp::PreDec => {
+                self.check_inc_dec_target(expr.span, target, op.as_str())
+            }
+            PrefixUnaryOp::AddressOf => self.check_address_of(expr, target, None),
+            PrefixUnaryOp::Deref => {
+                let t = self.synth_expr(target);
+                let resolved = self.state.infer.resolve_shallow(self.types, t);
+                if self.types.is_error(resolved) {
+                    return resolved;
+                }
+                match self.types.get(resolved) {
+                    Ty::Pointer { elem, .. } | Ty::Reference { elem, .. } => *elem,
+                    _ => {
+                        let found = self.types.format_ty(resolved, self.symbols);
+                        self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                            self.file_id,
+                            expr.span,
+                            format!("Cannot dereference non-pointer type `{}`", found),
+                        ));
+                        self.types.error()
+                    }
+                }
+            }
+            PrefixUnaryOp::Try
+            | PrefixUnaryOp::Await
+            | PrefixUnaryOp::Spawn
+            | PrefixUnaryOp::Delete
+            | PrefixUnaryOp::Typeof => self.types.error(),
+        }
+    }
+
+    /// Type-checks a postfix unary expression (`++`, `--`, `!`).
+    fn synth_unary_postfix(
+        &mut self,
+        expr: &'ast Expr,
+        op: PostfixUnaryOp,
+        target: &'ast Expr,
+    ) -> TyId {
+        match op {
+            PostfixUnaryOp::PostInc | PostfixUnaryOp::PostDec => {
+                self.check_inc_dec_target(expr.span, target, op.as_str())
+            }
+            PostfixUnaryOp::NonNull => self.types.error(),
+        }
+    }
+
+    /// Validates an increment/decrement operand for assignability, mutability, and numeric type.
+    fn check_inc_dec_target(&mut self, span: Span, target: &'ast Expr, op_str: &str) -> TyId {
+        let mut_res = self.check_lvalue_mutable(target);
+        let t = self.synth_expr(target);
+        match mut_res {
+            Ok(true) => {}
+            Ok(false) => {
+                self.diagnostics.push(diagnostic::immutable_mutation(
+                    self.file_id,
+                    target.span,
+                    format!("Cannot apply `{}` to an immutable target", op_str),
+                ));
+            }
+            Err(LvalueError::Immutable(msg)) => {
+                self.diagnostics.push(diagnostic::immutable_mutation(
+                    self.file_id,
+                    target.span,
+                    msg,
+                ));
+            }
+            Err(LvalueError::NotAssignable) => {
+                self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                    self.file_id,
+                    target.span,
+                    format!("Invalid target for `{}` operator", op_str),
+                ));
+            }
+        }
+        self.state.infer.require_numeric(
+            self.types,
+            self.symbols,
+            self.diagnostics,
+            self.file_id,
+            t,
+            span,
+            op_str,
+        )
+    }
+
+    /// Checks `&target`, propagating optional expected pointer/reference types and mutability rules.
+    fn check_address_of(
+        &mut self,
+        expr: &'ast Expr,
+        target: &'ast Expr,
+        expected: Option<TyId>,
+    ) -> TyId {
+        let mut_res = self.check_lvalue_mutable(target);
+        let target_ty = self.synth_expr(target);
+        let is_mutable = match mut_res {
+            Ok(m) => m,
+            Err(LvalueError::Immutable(_)) => false,
+            Err(LvalueError::NotAssignable) => {
+                self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                    self.file_id,
+                    target.span,
+                    "Cannot take address or reference of a non-lvalue expression",
+                ));
+                return self.record_node_type(expr.id, self.types.error());
+            }
+        };
+
+        if let Some(exp_ty) = expected {
+            match self.types.get(exp_ty).clone() {
+                Ty::Pointer { is_const, elem } => {
+                    if !is_const && !is_mutable {
+                        self.diagnostics.push(diagnostic::immutable_mutation(
+                            self.file_id,
+                            target.span,
+                            "Cannot take mutable pointer `*T` from an immutable `const` target",
+                        ));
+                    }
+                    self.state.infer.check_assignable(
+                        self.types,
+                        self.symbols,
+                        self.prelude,
+                        self.diagnostics,
+                        self.file_id,
+                        self.options.pointer_width,
+                        target_ty,
+                        elem,
+                        target.span,
+                    );
+                    return self.record_node_type(expr.id, exp_ty);
+                }
+                Ty::Reference { is_const, elem } => {
+                    if !is_const && !is_mutable {
+                        self.diagnostics.push(diagnostic::immutable_mutation(
+                            self.file_id,
+                            target.span,
+                            "Cannot take mutable reference `&T` from an immutable `const` target",
+                        ));
+                    }
+                    self.state.infer.check_assignable(
+                        self.types,
+                        self.symbols,
+                        self.prelude,
+                        self.diagnostics,
+                        self.file_id,
+                        self.options.pointer_width,
+                        target_ty,
+                        elem,
+                        target.span,
+                    );
+                    return self.record_node_type(expr.id, exp_ty);
+                }
+                _ => {}
+            }
+        }
+
+        let ty = self.types.intern_reference(target_ty, !is_mutable);
+        self.record_node_type(expr.id, ty)
+    }
+
+    /// Type-checks a binary operator expression.
+    fn synth_binary(
+        &mut self,
+        expr: &'ast Expr,
+        op: BinaryOp,
+        left: &'ast Expr,
+        right: &'ast Expr,
+    ) -> TyId {
+        match op {
+            BinaryOp::Add => {
+                let l_raw = self.synth_expr(left);
+                let r_raw = self.synth_expr(right);
+                let l = self.state.infer.resolve_shallow(self.types, l_raw);
+                let r = self.state.infer.resolve_shallow(self.types, r_raw);
+                if self.types.is_error(l) || self.types.is_error(r) {
+                    return self.types.error();
+                }
+                if l == self.types.string() || r == self.types.string() {
+                    if l == self.types.string() && r == self.types.string() {
+                        return self.types.string();
+                    }
+                    let l_str = self.types.format_ty(l, self.symbols);
+                    let r_str = self.types.format_ty(r, self.symbols);
+                    self.diagnostics.push(
+                        diagnostic::type_mismatch(self.file_id, expr.span, &l_str, &r_str)
+                            .with_note("Implicit string concatenation is prohibited; convert operands with `.toString()` or template strings."),
+                    );
+                    return self.types.error();
+                }
+                self.unify_numeric_binary(expr.span, l, r, "+")
+            }
+            BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem | BinaryOp::Pow => {
+                let l = self.synth_expr(left);
+                let r = self.synth_expr(right);
+                self.unify_numeric_binary(expr.span, l, r, op.as_str())
+            }
+            BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor => {
+                let l = self.synth_expr(left);
+                let r = self.synth_expr(right);
+                let l_int = self.state.infer.require_integer(
+                    self.types,
+                    self.symbols,
+                    self.diagnostics,
+                    self.file_id,
+                    l,
+                    left.span,
+                    op.as_str(),
+                );
+                let r_int = self.state.infer.require_integer(
+                    self.types,
+                    self.symbols,
+                    self.diagnostics,
+                    self.file_id,
+                    r,
+                    right.span,
+                    op.as_str(),
+                );
+                self.unify_resolved_pair(expr.span, l_int, r_int)
+            }
+            BinaryOp::Shl | BinaryOp::Shr | BinaryOp::Ushr => {
+                let l = self.synth_expr(left);
+                let r = self.synth_expr(right);
+                let l_int = self.state.infer.require_integer(
+                    self.types,
+                    self.symbols,
+                    self.diagnostics,
+                    self.file_id,
+                    l,
+                    left.span,
+                    op.as_str(),
+                );
+                let _r_int = self.state.infer.require_integer(
+                    self.types,
+                    self.symbols,
+                    self.diagnostics,
+                    self.file_id,
+                    r,
+                    right.span,
+                    op.as_str(),
+                );
+                l_int
+            }
+            BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+                let l = self.synth_expr(left);
+                let r = self.synth_expr(right);
+                let l_res = self.state.infer.resolve_shallow(self.types, l);
+                let r_res = self.state.infer.resolve_shallow(self.types, r);
+                if !self.types.is_error(l_res) && !self.types.is_error(r_res) {
+                    let l_ok =
+                        matches!(
+                            self.types.get(l_res),
+                            Ty::Primitive(p) if p.is_numeric() || *p == PrimitiveTy::Char
+                        ) || matches!(self.types.get(l_res), Ty::IntLiteral(_) | Ty::TypeVar(_));
+                    let r_ok =
+                        matches!(
+                            self.types.get(r_res),
+                            Ty::Primitive(p) if p.is_numeric() || *p == PrimitiveTy::Char
+                        ) || matches!(self.types.get(r_res), Ty::IntLiteral(_) | Ty::TypeVar(_));
+                    if !l_ok || !r_ok {
+                        self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                            self.file_id,
+                            expr.span,
+                            format!(
+                                "Relational operator `{}` requires numeric or `char` operands",
+                                op.as_str()
+                            ),
+                        ));
+                    } else {
+                        let _ = self.unify_resolved_pair(expr.span, l_res, r_res);
+                    }
+                }
+                self.types.bool()
+            }
+            BinaryOp::Eq | BinaryOp::Ne => {
+                self.check_equality_binary(expr.span, left, right);
+                self.types.bool()
+            }
+            BinaryOp::LogicalAnd | BinaryOp::LogicalOr => {
+                let bool_ty = self.types.bool();
+                self.check_expr(left, bool_ty);
+                self.check_expr(right, bool_ty);
+                bool_ty
+            }
+            BinaryOp::NullCoalescing => self.types.error(),
+        }
+    }
+
+    /// Checks equality (`==` / `!=`) operands including `null` and class hierarchy pairs.
+    fn check_equality_binary(&mut self, span: Span, left: &'ast Expr, right: &'ast Expr) {
+        let is_left_null = is_null_literal(left);
+        let is_right_null = is_null_literal(right);
+
+        if is_left_null && is_right_null {
+            self.diagnostics
+                .push(diagnostic::cannot_infer_without_context(
+                    self.file_id,
+                    span,
+                    "Cannot compare `null` with `null` without type context",
+                ));
+            return;
+        }
+        if is_left_null {
+            let r = self.synth_expr(right);
+            if !self.types.is_error(r) {
+                self.check_expr(left, r);
+            }
+            return;
+        }
+        if is_right_null {
+            let l = self.synth_expr(left);
+            if !self.types.is_error(l) {
+                self.check_expr(right, l);
+            }
+            return;
+        }
+
+        let l_raw = self.synth_expr(left);
+        let r_raw = self.synth_expr(right);
+        let l = self.state.infer.resolve_shallow(self.types, l_raw);
+        let r = self.state.infer.resolve_shallow(self.types, r_raw);
+        if self.types.is_error(l) || self.types.is_error(r) {
+            return;
+        }
+        if l == self.types.void() || r == self.types.void() {
+            self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                self.file_id,
+                span,
+                "Cannot compare `void` expressions with `==` or `!=`",
+            ));
+            return;
+        }
+        if subtype::is_class_hierarchy_related(self.types, self.symbols, self.prelude, l, r) {
+            return;
+        }
+        let _ = self.unify_resolved_pair(span, l, r);
+    }
+
+    /// Requires both operands to be numeric and unifies them, returning the unified type.
+    fn unify_numeric_binary(&mut self, span: Span, left: TyId, right: TyId, op_str: &str) -> TyId {
+        let l = self.state.infer.require_numeric(
+            self.types,
+            self.symbols,
+            self.diagnostics,
+            self.file_id,
+            left,
+            span,
+            op_str,
+        );
+        let r = self.state.infer.require_numeric(
+            self.types,
+            self.symbols,
+            self.diagnostics,
+            self.file_id,
+            right,
+            span,
+            op_str,
+        );
+        self.unify_resolved_pair(span, l, r)
+    }
+
+    /// Unifies two operand types and emits `E2001` if incompatible.
+    fn unify_resolved_pair(&mut self, span: Span, l: TyId, r: TyId) -> TyId {
+        match self.state.infer.unify(
+            self.types,
+            self.symbols,
+            self.diagnostics,
+            self.file_id,
+            self.options.pointer_width,
+            l,
+            r,
+            span,
+        ) {
+            Ok(ty) => ty,
+            Err(()) => {
+                let l_str = self.types.format_ty(l, self.symbols);
+                let r_str = self.types.format_ty(r, self.symbols);
+                self.diagnostics.push(diagnostic::type_mismatch(
+                    self.file_id,
+                    span,
+                    &l_str,
+                    &r_str,
+                ));
+                self.types.error()
+            }
+        }
+    }
+
+    /// Type-checks simple and compound assignment expressions, returning the LHS type.
+    fn synth_assign(
+        &mut self,
+        expr: &'ast Expr,
+        op: AssignOp,
+        target: &'ast Expr,
+        value: &'ast Expr,
+    ) -> TyId {
+        let mut_res = self.check_lvalue_mutable(target);
+        let lhs_ty = if op == AssignOp::Assign {
+            self.synth_lvalue_write_type(target)
+        } else {
+            self.synth_expr(target)
+        };
+
+        match mut_res {
+            Ok(true) => {}
+            Ok(false) => {
+                self.diagnostics.push(diagnostic::immutable_mutation(
+                    self.file_id,
+                    target.span,
+                    "Cannot assign to an immutable `const` or `readonly` target",
+                ));
+            }
+            Err(LvalueError::Immutable(msg)) => {
+                self.diagnostics.push(diagnostic::immutable_mutation(
+                    self.file_id,
+                    target.span,
+                    msg,
+                ));
+            }
+            Err(LvalueError::NotAssignable) => {
+                self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                    self.file_id,
+                    target.span,
+                    "Invalid assignment target",
+                ));
+            }
+        }
+
+        if let Some(bin_op) = op.to_binary_op() {
+            match bin_op {
+                BinaryOp::Add => {
+                    let lhs_res = self.state.infer.resolve_shallow(self.types, lhs_ty);
+                    if lhs_res == self.types.string() {
+                        self.check_expr(value, lhs_res);
+                    } else if !self.types.is_error(lhs_res) {
+                        let rhs_ty = self.synth_expr(value);
+                        let res =
+                            self.unify_numeric_binary(expr.span, lhs_res, rhs_ty, op.as_str());
+                        if !self.types.is_error(res) {
+                            self.state.infer.check_assignable(
+                                self.types,
+                                self.symbols,
+                                self.prelude,
+                                self.diagnostics,
+                                self.file_id,
+                                self.options.pointer_width,
+                                res,
+                                lhs_res,
+                                expr.span,
+                            );
+                        }
+                    } else {
+                        self.synth_expr(value);
+                    }
+                }
+                BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem | BinaryOp::Pow => {
+                    let rhs_ty = self.synth_expr(value);
+                    let res = self.unify_numeric_binary(expr.span, lhs_ty, rhs_ty, op.as_str());
+                    if !self.types.is_error(res) {
+                        self.state.infer.check_assignable(
+                            self.types,
+                            self.symbols,
+                            self.prelude,
+                            self.diagnostics,
+                            self.file_id,
+                            self.options.pointer_width,
+                            res,
+                            lhs_ty,
+                            expr.span,
+                        );
+                    }
+                }
+                BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor => {
+                    let l_int = self.state.infer.require_integer(
+                        self.types,
+                        self.symbols,
+                        self.diagnostics,
+                        self.file_id,
+                        lhs_ty,
+                        target.span,
+                        op.as_str(),
+                    );
+                    let rhs_ty = self.synth_expr(value);
+                    let r_int = self.state.infer.require_integer(
+                        self.types,
+                        self.symbols,
+                        self.diagnostics,
+                        self.file_id,
+                        rhs_ty,
+                        value.span,
+                        op.as_str(),
+                    );
+                    let _ = self.unify_resolved_pair(expr.span, l_int, r_int);
+                }
+                BinaryOp::Shl | BinaryOp::Shr | BinaryOp::Ushr => {
+                    let _ = self.state.infer.require_integer(
+                        self.types,
+                        self.symbols,
+                        self.diagnostics,
+                        self.file_id,
+                        lhs_ty,
+                        target.span,
+                        op.as_str(),
+                    );
+                    let rhs_ty = self.synth_expr(value);
+                    let _ = self.state.infer.require_integer(
+                        self.types,
+                        self.symbols,
+                        self.diagnostics,
+                        self.file_id,
+                        rhs_ty,
+                        value.span,
+                        op.as_str(),
+                    );
+                }
+                BinaryOp::LogicalAnd | BinaryOp::LogicalOr => {
+                    let bool_ty = self.types.bool();
+                    self.state.infer.check_assignable(
+                        self.types,
+                        self.symbols,
+                        self.prelude,
+                        self.diagnostics,
+                        self.file_id,
+                        self.options.pointer_width,
+                        lhs_ty,
+                        bool_ty,
+                        target.span,
+                    );
+                    self.check_expr(value, bool_ty);
+                }
+                _ => {
+                    self.synth_expr(value);
+                }
+            }
+        } else {
+            self.check_expr(value, lhs_ty);
+        }
+
+        self.state.infer.resolve_shallow(self.types, lhs_ty)
+    }
+
+    /// Synthesizes the accepted value type for a write-position lvalue (supporting write-only setters).
+    fn synth_lvalue_write_type(&mut self, target: &'ast Expr) -> TyId {
+        if let ExprKind::Member {
+            target: recv,
+            property,
+            is_optional: false,
+        } = &target.kind
+        {
+            if let Some(resolved) = self.resolve_member_access(target, recv, property) {
+                if let SymbolKind::Accessor {
+                    setter: Some(setter_id),
+                    ..
+                } = self.symbols.get(resolved.symbol).kind
+                {
+                    let param_ty = self.symbols.get(setter_id).ty.and_then(|sig_id| {
+                        if let Ty::Function(f) = self.types.get(sig_id) {
+                            f.params.first().map(|p| p.ty)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(raw_ty) = param_ty {
+                        let sub_ty = subtype::substitute_owner_type_args(
+                            self.types,
+                            self.symbols,
+                            resolved.owner,
+                            &resolved.owner_type_args,
+                            raw_ty,
+                        );
+                        return self.record_node_type(target.id, sub_ty);
+                    }
+                }
+            }
+        }
+        self.synth_expr(target)
+    }
+
+    /// Checks whether `expr` is a valid lvalue and returns `Ok(true)` if mutable, `Ok(false)` if immutable.
+    fn check_lvalue_mutable(&mut self, expr: &'ast Expr) -> Result<bool, LvalueError> {
+        match &expr.kind {
+            ExprKind::Parenthesized(inner) => self.check_lvalue_mutable(inner),
+            ExprKind::This => Ok(true),
+            ExprKind::Ident(ident) => {
+                let Some(sym_id) = self
+                    .symbols
+                    .lookup(self.state.current_scope, ident.as_str())
+                else {
+                    return Ok(true);
+                };
+                match &self.symbols.get(sym_id).kind {
+                    SymbolKind::Variable { binding, .. } => match binding {
+                        BindingKind::Const => Ok(false),
+                        BindingKind::Using => Ok(false),
+                        BindingKind::Let | BindingKind::Param | BindingKind::RestParam => {
+                            let is_const_ref = self.symbols.get(sym_id).ty.is_some_and(|ty| {
+                                matches!(self.types.get(ty), Ty::Reference { is_const: true, .. })
+                            });
+                            Ok(!is_const_ref)
+                        }
+                    },
+                    SymbolKind::ExternVar { is_const, .. } => Ok(!*is_const),
+                    _ => Err(LvalueError::NotAssignable),
+                }
+            }
+            ExprKind::Member {
+                target: recv,
+                property,
+                is_optional: false,
+            } => {
+                let prop_name = member_prop_name(property);
+                // Static member target (`Type.staticField`).
+                if let ExprKind::Ident(id) = &recv.kind {
+                    if let Some(sym_id) = self.symbols.lookup(self.state.current_scope, id.as_str())
+                    {
+                        if matches!(
+                            self.symbols.get(sym_id).kind,
+                            SymbolKind::Struct { .. }
+                                | SymbolKind::Class { .. }
+                                | SymbolKind::Enum { .. }
+                        ) {
+                            let Some(member_id) = self.symbols.lookup_member(sym_id, prop_name)
+                            else {
+                                return Ok(true);
+                            };
+                            return match &self.symbols.get(member_id).kind {
+                                SymbolKind::Field { is_readonly, .. } => Ok(!*is_readonly),
+                                SymbolKind::Accessor { setter, .. } => {
+                                    if setter.is_some() {
+                                        Ok(true)
+                                    } else {
+                                        Err(LvalueError::Immutable(
+                                            "Cannot assign to a getter-only property without a `set` accessor",
+                                        ))
+                                    }
+                                }
+                                _ => Err(LvalueError::NotAssignable),
+                            };
+                        }
+                    }
+                }
+
+                let recv_ty = self.synth_expr(recv);
+                let recv_res = self.state.infer.resolve_shallow(self.types, recv_ty);
+                if self.types.is_error(recv_res) {
+                    return Ok(true);
+                }
+                let Some(resolved) = subtype::lookup_instance_member(
+                    self.types,
+                    self.symbols,
+                    self.prelude,
+                    recv_res,
+                    prop_name,
+                ) else {
+                    return Ok(true);
+                };
+
+                match &self.symbols.get(resolved.symbol).kind {
+                    SymbolKind::Field { is_readonly, .. } => {
+                        let in_ctor_on_this = self.state.owner_type.is_some_and(|o| {
+                            o.is_constructor && matches!(recv.kind, ExprKind::This)
+                        });
+                        if *is_readonly && !in_ctor_on_this {
+                            return Err(LvalueError::Immutable(
+                                "Cannot assign to a `readonly` field outside the constructor",
+                            ));
+                        }
+                        if subtype::is_value_type(self.types, self.symbols, recv_res) {
+                            return self.check_lvalue_mutable(recv);
+                        }
+                        if let Ty::Reference { is_const, .. } | Ty::Pointer { is_const, .. } =
+                            self.types.get(recv_res)
+                        {
+                            if *is_const {
+                                return Ok(false);
+                            }
+                        }
+                        Ok(true)
+                    }
+                    SymbolKind::Accessor { setter, .. } => {
+                        if setter.is_none() {
+                            return Err(LvalueError::Immutable(
+                                "Cannot assign to a getter-only property without a `set` accessor",
+                            ));
+                        }
+                        Ok(true)
+                    }
+                    _ => Err(LvalueError::NotAssignable),
+                }
+            }
+            ExprKind::Index {
+                target: recv,
+                is_optional: false,
+                ..
+            } => {
+                let recv_ty = self.synth_expr(recv);
+                let recv_res = self.state.infer.resolve_shallow(self.types, recv_ty);
+                if self.types.is_error(recv_res) {
+                    return Ok(true);
+                }
+                match self.types.get(recv_res) {
+                    Ty::FixedArray { .. } => self.check_lvalue_mutable(recv),
+                    Ty::Pointer { is_const, .. } | Ty::Reference { is_const, .. } => Ok(!*is_const),
+                    Ty::Primitive(PrimitiveTy::String) => Err(LvalueError::Immutable(
+                        "Cannot mutate individual characters of an immutable `string`",
+                    )),
+                    _ => Ok(true),
+                }
+            }
+            ExprKind::UnaryPrefix {
+                op: PrefixUnaryOp::Deref,
+                target: ptr,
+            } => {
+                let ptr_ty = self.synth_expr(ptr);
+                let ptr_res = self.state.infer.resolve_shallow(self.types, ptr_ty);
+                match self.types.get(ptr_res) {
+                    Ty::Pointer { is_const, .. } | Ty::Reference { is_const, .. } => Ok(!*is_const),
+                    _ => Ok(true),
+                }
+            }
+            _ => Err(LvalueError::NotAssignable),
+        }
+    }
+
+    /// Synthesizes the result type of a ternary conditional `cond ? a : b`.
+    fn synth_ternary(
+        &mut self,
+        expr: &'ast Expr,
+        condition: &'ast Expr,
+        then_expr: &'ast Expr,
+        else_expr: &'ast Expr,
+    ) -> TyId {
+        let bool_ty = self.types.bool();
+        self.check_expr(condition, bool_ty);
+        let t_raw = self.synth_expr(then_expr);
+        let e_raw = self.synth_expr(else_expr);
+        let t = self.state.infer.resolve_shallow(self.types, t_raw);
+        let e = self.state.infer.resolve_shallow(self.types, e_raw);
+        if self.types.is_error(t) || self.types.is_error(e) {
+            return self.types.error();
+        }
+        if t == self.types.never() {
+            return e;
+        }
+        if e == self.types.never() {
+            return t;
+        }
+        if subtype::is_assignable(self.types, self.symbols, self.prelude, e, t) {
+            return t;
+        }
+        if subtype::is_assignable(self.types, self.symbols, self.prelude, t, e) {
+            return e;
+        }
+        if let Some(common) =
+            subtype::common_class_base(self.types, self.symbols, self.prelude, t, e)
+        {
+            return common;
+        }
+        self.unify_resolved_pair(expr.span, t, e)
+    }
+
+    /// Type-checks an explicit `expr as Type` cast against the permission matrix.
+    fn synth_cast(
+        &mut self,
+        expr: &'ast Expr,
+        inner: &'ast Expr,
+        ast_ty: &'ast kyanos_ast::Type,
+    ) -> TyId {
+        let from_raw = self.synth_expr(inner);
+        let to_ty = self.resolve_ast_type(ast_ty);
+        let from_ty = self.state.infer.resolve_shallow(self.types, from_raw);
+
+        if self.types.is_error(from_ty) || self.types.is_error(to_ty) {
+            return to_ty;
+        }
+
+        // If `from_ty` is an unconstrained `{integer}`, bind it when casting to numeric/char/enum/ptr,
+        // or resolve `{integer}` before checking `Object` boxing.
+        if let Some((_, constraint)) = self.state.infer.is_int_literal(self.types, from_ty) {
+            match self.types.get(to_ty) {
+                Ty::Primitive(p) if p.is_numeric() => {
+                    if p.is_float() && constraint == crate::infer::IntConstraint::MustBeInt {
+                        let from_str = self.types.format_ty(from_ty, self.symbols);
+                        let to_str = self.types.format_ty(to_ty, self.symbols);
+                        self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                            self.file_id,
+                            expr.span,
+                            format!("Cannot cast `{}` to `{}`", from_str, to_str),
+                        ));
+                        return to_ty;
+                    }
+                    let _ = self.state.infer.unify(
+                        self.types,
+                        self.symbols,
+                        self.diagnostics,
+                        self.file_id,
+                        self.options.pointer_width,
+                        from_ty,
+                        to_ty,
+                        expr.span,
+                    );
+                    return to_ty;
+                }
+                Ty::Primitive(PrimitiveTy::Char)
+                | Ty::Pointer { .. }
+                | Ty::Primitive(PrimitiveTy::Rawptr) => return to_ty,
+                _ => {}
+            }
+        }
+
+        match subtype::check_cast(self.types, self.symbols, self.prelude, from_ty, to_ty) {
+            CastCheck::Allowed => to_ty,
+            CastCheck::ForbiddenClassToRawptr => {
+                let from_str = self.types.format_ty(from_ty, self.symbols);
+                self.diagnostics.push(
+                    diagnostic::invalid_cast_or_operator(
+                        self.file_id,
+                        expr.span,
+                        format!(
+                            "Direct cast from ORC-managed class `{}` to `rawptr` is forbidden",
+                            from_str
+                        ),
+                    )
+                    .with_hint(
+                        "Use `FFI.intoRaw(obj)` to retain ORC ownership across FFI boundaries.",
+                    ),
+                );
+                to_ty
+            }
+            CastCheck::Disallowed => {
+                let from_str = self.types.format_ty(from_ty, self.symbols);
+                let to_str = self.types.format_ty(to_ty, self.symbols);
+                self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                    self.file_id,
+                    expr.span,
+                    format!("Cannot cast `{}` to `{}`", from_str, to_str),
+                ));
+                to_ty
+            }
+        }
+    }
+
+    /// Resolves and checks a member access `target.property` (static, enum, or instance).
+    fn synth_member(
+        &mut self,
+        expr: &'ast Expr,
+        target: &'ast Expr,
+        property: &MemberProperty,
+    ) -> TyId {
+        let Some(resolved) = self.resolve_member_access(expr, target, property) else {
+            return self.types.error();
+        };
+
+        let prop_name = member_prop_name(property);
+        let sym_kind = self.symbols.get(resolved.symbol).kind.clone();
+        match sym_kind {
+            SymbolKind::EnumVariant { .. } => {
+                self.module
+                    .set_resolution(expr.id, Resolution::EnumVariant(resolved.symbol));
+                let raw_ty = self
+                    .symbols
+                    .get(resolved.symbol)
+                    .ty
+                    .unwrap_or_else(|| self.types.error());
+                subtype::substitute_owner_type_args(
+                    self.types,
+                    self.symbols,
+                    resolved.owner,
+                    &resolved.owner_type_args,
+                    raw_ty,
+                )
+            }
+            SymbolKind::Function { .. } | SymbolKind::Method { .. } => {
+                self.module
+                    .set_resolution(expr.id, Resolution::Member(resolved.symbol));
+                self.ensure_fn_return_resolved(resolved.symbol, expr.span);
+                let raw_ty = self
+                    .symbols
+                    .get(resolved.symbol)
+                    .ty
+                    .unwrap_or_else(|| self.types.error());
+                subtype::substitute_owner_type_args(
+                    self.types,
+                    self.symbols,
+                    resolved.owner,
+                    &resolved.owner_type_args,
+                    raw_ty,
+                )
+            }
+            SymbolKind::Field { .. } => {
+                self.module
+                    .set_resolution(expr.id, Resolution::Member(resolved.symbol));
+                let raw_ty = self.ensure_var_or_field_typed(resolved.symbol, expr.span);
+                subtype::substitute_owner_type_args(
+                    self.types,
+                    self.symbols,
+                    resolved.owner,
+                    &resolved.owner_type_args,
+                    raw_ty,
+                )
+            }
+            SymbolKind::Accessor { getter, .. } => {
+                self.module
+                    .set_resolution(expr.id, Resolution::Member(resolved.symbol));
+                let Some(getter_id) = getter else {
+                    self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                        self.file_id,
+                        property.span(),
+                        format!(
+                            "Property `{}` is write-only and has no `get` accessor",
+                            prop_name
+                        ),
+                    ));
+                    return self.types.error();
+                };
+                self.ensure_fn_return_resolved(getter_id, expr.span);
+                let raw_ty = self
+                    .symbols
+                    .get(resolved.symbol)
+                    .ty
+                    .unwrap_or_else(|| self.types.error());
+                subtype::substitute_owner_type_args(
+                    self.types,
+                    self.symbols,
+                    resolved.owner,
+                    &resolved.owner_type_args,
+                    raw_ty,
+                )
+            }
+            _ => resolved.ty,
+        }
+    }
+
+    /// Resolves a member lookup on `target.property` and emits diagnostics on unknown/mismatched members.
+    fn resolve_member_access(
+        &mut self,
+        expr: &'ast Expr,
+        target: &'ast Expr,
+        property: &MemberProperty,
+    ) -> Option<subtype::ResolvedMember> {
+        let prop_name = member_prop_name(property);
+
+        // `super.member`
+        if matches!(target.kind, ExprKind::Super) {
+            let Some(owner) = self.state.owner_type else {
+                self.diagnostics.push(diagnostic::invalid_self_or_super(
+                    self.file_id,
+                    target.span,
+                    "`super` can only be used inside a derived class",
+                ));
+                return None;
+            };
+            if owner.is_static {
+                self.diagnostics.push(diagnostic::invalid_self_or_super(
+                    self.file_id,
+                    target.span,
+                    "`super` cannot be used in a `static` method or accessor",
+                ));
+                return None;
+            }
+            let Some(base_ty) = owner.base_class else {
+                self.diagnostics.push(diagnostic::invalid_self_or_super(
+                    self.file_id,
+                    target.span,
+                    "Current type has no base class for `super` member access",
+                ));
+                return None;
+            };
+            self.record_node_type(target.id, base_ty);
+            let Some(found) = subtype::lookup_instance_member(
+                self.types,
+                self.symbols,
+                self.prelude,
+                base_ty,
+                prop_name,
+            ) else {
+                let base_str = self.types.format_ty(base_ty, self.symbols);
+                self.diagnostics.push(diagnostic::undefined_member(
+                    self.file_id,
+                    property.span(),
+                    &base_str,
+                    prop_name,
+                ));
+                return None;
+            };
+            self.module.set_span_symbol(property.span(), found.symbol);
+            return Some(found);
+        }
+
+        // Static / Enum variant access `TypeName.member`.
+        if let ExprKind::Ident(id) = &target.kind {
+            if let Some(sym_id) = self.symbols.lookup(self.state.current_scope, id.as_str()) {
+                let is_type_ns = matches!(
+                    self.symbols.get(sym_id).kind,
+                    SymbolKind::Struct { .. } | SymbolKind::Class { .. } | SymbolKind::Enum { .. }
+                );
+                if is_type_ns {
+                    let type_ty = self
+                        .symbols
+                        .get(sym_id)
+                        .ty
+                        .unwrap_or_else(|| self.types.error());
+                    self.module
+                        .set_resolution(target.id, Resolution::Symbol(sym_id));
+                    self.module.set_span_symbol(id.span, sym_id);
+                    self.record_node_type(target.id, type_ty);
+
+                    let Some(found) = subtype::lookup_static_member(
+                        self.types,
+                        self.symbols,
+                        sym_id,
+                        &[],
+                        prop_name,
+                    ) else {
+                        self.diagnostics.push(diagnostic::undefined_member(
+                            self.file_id,
+                            property.span(),
+                            id.as_str(),
+                            prop_name,
+                        ));
+                        return None;
+                    };
+                    if !found.is_static {
+                        self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                            self.file_id,
+                            expr.span,
+                            format!(
+                                "Cannot access instance member `{}` directly on type `{}`",
+                                prop_name,
+                                id.as_str()
+                            ),
+                        ));
+                        return None;
+                    }
+                    self.module.set_span_symbol(property.span(), found.symbol);
+                    return Some(found);
+                }
+            }
+        }
+
+        // Instance member access `expr.member`.
+        let recv_raw = self.synth_expr(target);
+        let recv_ty = self.state.infer.resolve_shallow(self.types, recv_raw);
+        if self.types.is_error(recv_ty) {
+            return None;
+        }
+        let Some(found) = subtype::lookup_instance_member(
+            self.types,
+            self.symbols,
+            self.prelude,
+            recv_ty,
+            prop_name,
+        ) else {
+            let ty_str = self.types.format_ty(recv_ty, self.symbols);
+            self.diagnostics.push(diagnostic::undefined_member(
+                self.file_id,
+                property.span(),
+                &ty_str,
+                prop_name,
+            ));
+            return None;
+        };
+        if found.is_static {
+            let ty_str = self.types.format_ty(recv_ty, self.symbols);
+            self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                self.file_id,
+                property.span(),
+                format!(
+                    "Cannot access static member `{}` on an instance of `{}`",
+                    prop_name, ty_str
+                ),
+            ));
+            return None;
+        }
+        self.module.set_span_symbol(property.span(), found.symbol);
+        Some(found)
+    }
+
+    /// Type-checks an index expression `target[index]`, applying `MustBeInt` to integer indices.
+    fn synth_index(&mut self, expr: &'ast Expr, target: &'ast Expr, index: &'ast Expr) -> TyId {
+        let recv_raw = self.synth_expr(target);
+        let recv_ty = self.state.infer.resolve_shallow(self.types, recv_raw);
+
+        if self.types.is_error(recv_ty) {
+            self.synth_expr(index);
+            return self.types.error();
+        }
+
+        let unwrapped = match self.types.get(recv_ty) {
+            Ty::Reference { elem, .. } => *elem,
+            _ => recv_ty,
+        };
+
+        if let Some(elem_ty) = self.prelude.as_array(self.types, unwrapped) {
+            let idx_ty = self.synth_expr(index);
+            self.state.infer.require_integer(
+                self.types,
+                self.symbols,
+                self.diagnostics,
+                self.file_id,
+                idx_ty,
+                index.span,
+                "array index",
+            );
+            return elem_ty;
+        }
+
+        if let Some((key_ty, val_ty)) = self.prelude.as_map(self.types, unwrapped) {
+            self.check_expr(index, key_ty);
+            return self.prelude.option_ty(self.types, val_ty);
+        }
+
+        match self.types.get(unwrapped).clone() {
+            Ty::FixedArray { elem, .. } => {
+                let idx_ty = self.synth_expr(index);
+                self.state.infer.require_integer(
+                    self.types,
+                    self.symbols,
+                    self.diagnostics,
+                    self.file_id,
+                    idx_ty,
+                    index.span,
+                    "array index",
+                );
+                elem
+            }
+            Ty::Primitive(PrimitiveTy::String) => {
+                let idx_ty = self.synth_expr(index);
+                self.state.infer.require_integer(
+                    self.types,
+                    self.symbols,
+                    self.diagnostics,
+                    self.file_id,
+                    idx_ty,
+                    index.span,
+                    "string index",
+                );
+                self.types.char()
+            }
+            Ty::Pointer { elem, .. } => {
+                let idx_ty = self.synth_expr(index);
+                self.state.infer.require_integer(
+                    self.types,
+                    self.symbols,
+                    self.diagnostics,
+                    self.file_id,
+                    idx_ty,
+                    index.span,
+                    "pointer index",
+                );
+                elem
+            }
+            _ => {
+                self.synth_expr(index);
+                let found = self.types.format_ty(unwrapped, self.symbols);
+                self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                    self.file_id,
+                    expr.span,
+                    format!("Type `{}` cannot be indexed", found),
+                ));
+                self.types.error()
+            }
+        }
+    }
+
+    /// Type-checks a call expression (`super(...)`, enum variant constructor, or function/method call).
+    fn synth_call(
+        &mut self,
+        expr: &'ast Expr,
+        callee: &'ast Expr,
+        type_arguments: Option<&'ast kyanos_ast::TypeArguments>,
+        args: &'ast [Argument],
+    ) -> TyId {
+        // 1. `super(...)` constructor chaining call.
+        if matches!(callee.kind, ExprKind::Super) {
+            return self.check_super_ctor_call(expr, callee, args);
+        }
+
+        // 2. Enum variant payload construction `Enum.Variant(args...)`.
+        if let ExprKind::Member {
+            target,
+            property,
+            is_optional: false,
+        } = &callee.kind
+        {
+            if let ExprKind::Ident(enum_id_ast) = &target.kind {
+                if let Some(enum_sym) = self
+                    .symbols
+                    .lookup(self.state.current_scope, enum_id_ast.as_str())
+                {
+                    if matches!(self.symbols.get(enum_sym).kind, SymbolKind::Enum { .. }) {
+                        let v_name = member_prop_name(property);
+                        if let Some(v_sym) = self.symbols.lookup_member(enum_sym, v_name) {
+                            if let SymbolKind::EnumVariant { payload_types, .. } =
+                                self.symbols.get(v_sym).kind.clone()
+                            {
+                                self.module
+                                    .set_resolution(callee.id, Resolution::EnumVariant(v_sym));
+                                self.module.set_span_symbol(property.span(), v_sym);
+                                let enum_ty = self
+                                    .symbols
+                                    .get(enum_sym)
+                                    .ty
+                                    .unwrap_or_else(|| self.types.error());
+                                self.record_node_type(target.id, enum_ty);
+                                self.record_node_type(callee.id, enum_ty);
+                                if args.len() != payload_types.len() {
+                                    self.diagnostics.push(diagnostic::argument_count_mismatch(
+                                        self.file_id,
+                                        expr.span,
+                                        format!(
+                                            "Variant `{}.{}` expects {} argument(s), got {}",
+                                            enum_id_ast.as_str(),
+                                            v_name,
+                                            payload_types.len(),
+                                            args.len()
+                                        ),
+                                    ));
+                                }
+                                for (arg, &(_, p_ty)) in args.iter().zip(payload_types.iter()) {
+                                    self.check_expr(&arg.expr, p_ty);
+                                }
+                                return enum_ty;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let callee_raw = self.synth_expr(callee);
+        let callee_ty = self.state.infer.resolve_shallow(self.types, callee_raw);
+        if self.types.is_error(callee_ty) {
+            for arg in args {
+                self.synth_expr(&arg.expr);
+            }
+            return self.types.error();
+        }
+
+        let Ty::Function(mut fn_ty) = self.types.get(callee_ty).clone() else {
+            for arg in args {
+                self.synth_expr(&arg.expr);
+            }
+            let found = self.types.format_ty(callee_ty, self.symbols);
+            self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                self.file_id,
+                callee.span,
+                format!("Expression of type `{}` is not callable", found),
+            ));
+            return self.types.error();
+        };
+
+        // Substitute explicit `<T, ...>` type arguments if provided on a generic callee.
+        if let Some(ta) = type_arguments {
+            let resolved_targs: Vec<TyId> =
+                ta.args.iter().map(|t| self.resolve_ast_type(t)).collect();
+            self.module
+                .set_generic_instantiation(expr.id, resolved_targs.clone());
+            if let Some(Resolution::Symbol(sym_id) | Resolution::Member(sym_id)) =
+                self.module.resolution(callee.id)
+            {
+                let tps = match &self.symbols.get(sym_id).kind {
+                    SymbolKind::Function { type_params, .. }
+                    | SymbolKind::Method { type_params, .. } => type_params.clone(),
+                    _ => Vec::new(),
+                };
+                if !tps.is_empty() && tps.len() == resolved_targs.len() {
+                    let mut subst = std::collections::HashMap::with_capacity(tps.len());
+                    for (&tp, &arg_ty) in tps.iter().zip(resolved_targs.iter()) {
+                        subst.insert(tp, arg_ty);
+                    }
+                    let sub_fn = substitute_type(self.types, callee_ty, &subst);
+                    if let Ty::Function(f) = self.types.get(sub_fn) {
+                        fn_ty = f.clone();
+                    }
+                }
+            }
+        }
+
+        self.check_call_args(expr.span, &fn_ty, args);
+        fn_ty.ret
+    }
+
+    /// Type-checks `super(...)` inside a derived class constructor.
+    fn check_super_ctor_call(
+        &mut self,
+        expr: &'ast Expr,
+        callee: &'ast Expr,
+        args: &'ast [Argument],
+    ) -> TyId {
+        let Some(owner) = self.state.owner_type else {
+            self.diagnostics.push(diagnostic::invalid_self_or_super(
+                self.file_id,
+                expr.span,
+                "`super(...)` can only be called inside a derived class constructor",
+            ));
+            for arg in args {
+                self.synth_expr(&arg.expr);
+            }
+            return self.types.error();
+        };
+        if !owner.is_constructor || owner.is_struct {
+            self.diagnostics.push(diagnostic::invalid_self_or_super(
+                self.file_id,
+                expr.span,
+                "`super(...)` can only be called inside a class constructor",
+            ));
+            for arg in args {
+                self.synth_expr(&arg.expr);
+            }
+            return self.types.error();
+        }
+        let Some(base_ty) = owner.base_class else {
+            self.diagnostics.push(diagnostic::invalid_self_or_super(
+                self.file_id,
+                expr.span,
+                "Current class has no base class",
+            ));
+            return self.types.void();
+        };
+
+        self.record_node_type(callee.id, base_ty);
+        if let Some((ctor_id, ctor_fn_ty)) = self.find_inherited_constructor(base_ty) {
+            self.module
+                .set_resolution(callee.id, Resolution::Member(ctor_id));
+            self.check_call_args(expr.span, &ctor_fn_ty, args);
+        } else if !args.is_empty() {
+            self.diagnostics.push(diagnostic::argument_count_mismatch(
+                self.file_id,
+                expr.span,
+                format!("Base constructor expects 0 arguments, got {}", args.len()),
+            ));
+            for arg in args {
+                self.synth_expr(&arg.expr);
+            }
+        }
+        self.types.void()
+    }
+
+    /// Checks a `new ClassName(...)` or `new StructName(...)` instantiation expression.
+    fn synth_new(
+        &mut self,
+        expr: &'ast Expr,
+        callee: &'ast Expr,
+        type_arguments: Option<&'ast kyanos_ast::TypeArguments>,
+        args: Option<&'ast [Argument]>,
+    ) -> TyId {
+        let args = args.unwrap_or(&[]);
+        let ExprKind::Ident(ident) = &callee.kind else {
+            self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                self.file_id,
+                callee.span,
+                "`new` target must be a `class` or `struct` name",
+            ));
+            for arg in args {
+                self.synth_expr(&arg.expr);
+            }
+            return self.types.error();
+        };
+
+        let Some(sym_id) = self
+            .symbols
+            .lookup(self.state.current_scope, ident.as_str())
+        else {
+            self.diagnostics.push(diagnostic::undefined_type(
+                self.file_id,
+                ident.span,
+                ident.as_str(),
+            ));
+            for arg in args {
+                self.synth_expr(&arg.expr);
+            }
+            return self.types.error();
+        };
+        self.module.set_span_symbol(ident.span, sym_id);
+        self.module
+            .set_resolution(callee.id, Resolution::Symbol(sym_id));
+
+        let (type_params, is_class, is_struct, own_ctor) = match &self.symbols.get(sym_id).kind {
+            SymbolKind::Class {
+                type_params,
+                constructor,
+                ..
+            } => (type_params.clone(), true, false, *constructor),
+            SymbolKind::Struct {
+                type_params,
+                constructor,
+                ..
+            } => (type_params.clone(), false, true, *constructor),
+            _ => {
+                self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                    self.file_id,
+                    callee.span,
+                    format!("`{}` is not a `class` or `struct`", ident.as_str()),
+                ));
+                for arg in args {
+                    self.synth_expr(&arg.expr);
+                }
+                return self.types.error();
+            }
+        };
+
+        let resolved_args = resolve_type_args_in_scope(
+            self.types,
+            self.symbols,
+            self.prelude,
+            self.module,
+            self.diagnostics,
+            self.const_exprs,
+            self.options,
+            self.file_id,
+            self.root_scope,
+            ident.as_str(),
+            &type_params,
+            type_arguments.map(|ta| ta.args.as_slice()),
+            type_arguments.map_or(expr.span, |ta| ta.span),
+            self.state.current_scope,
+            self.state.owner_ctx,
+        );
+        if !resolved_args.is_empty() {
+            self.module
+                .set_generic_instantiation(expr.id, resolved_args.clone());
+        }
+
+        let instance_ty = self.types.intern_named(sym_id, resolved_args);
+        self.record_node_type(callee.id, instance_ty);
+
+        if is_struct {
+            if let Some(ctor_id) = own_ctor {
+                let raw_sig = self
+                    .symbols
+                    .get(ctor_id)
+                    .ty
+                    .unwrap_or_else(|| self.types.error());
+                let ctor_ty = match self.types.get(instance_ty).clone() {
+                    Ty::Named { type_args, .. } => subtype::substitute_owner_type_args(
+                        self.types,
+                        self.symbols,
+                        sym_id,
+                        &type_args,
+                        raw_sig,
+                    ),
+                    _ => raw_sig,
+                };
+                self.module
+                    .set_resolution(expr.id, Resolution::Member(ctor_id));
+                if let Ty::Function(fn_ty) = self.types.get(ctor_ty).clone() {
+                    self.check_call_args(expr.span, &fn_ty, args);
+                }
+                return instance_ty;
+            }
+            self.diagnostics.push(
+                diagnostic::invalid_cast_or_operator(
+                    self.file_id,
+                    expr.span,
+                    format!(
+                        "Struct `{}` does not define a `constructor`; use struct literal syntax `{} {{ ... }}` instead",
+                        ident.as_str(),
+                        ident.as_str()
+                    ),
+                ),
+            );
+            for arg in args {
+                self.synth_expr(&arg.expr);
+            }
+            return instance_ty;
+        }
+
+        if is_class {
+            if let Some((ctor_id, ctor_fn_ty)) = self.find_inherited_constructor(instance_ty) {
+                self.module
+                    .set_resolution(expr.id, Resolution::Member(ctor_id));
+                self.check_call_args(expr.span, &ctor_fn_ty, args);
+            } else {
+                self.module
+                    .set_resolution(expr.id, Resolution::Symbol(sym_id));
+                if !args.is_empty() {
+                    self.diagnostics.push(diagnostic::argument_count_mismatch(
+                        self.file_id,
+                        expr.span,
+                        format!(
+                            "`new {}()` expects 0 arguments, got {}",
+                            ident.as_str(),
+                            args.len()
+                        ),
+                    ));
+                    for arg in args {
+                        self.synth_expr(&arg.expr);
+                    }
+                }
+            }
+        }
+
+        instance_ty
+    }
+
+    /// Walks a class inheritance chain to find the nearest explicit constructor, substituting type arguments.
+    fn find_inherited_constructor(&mut self, class_ty: TyId) -> Option<(SymbolId, FunctionTy)> {
+        let mut visited = HashSet::new();
+        let mut current = class_ty;
+
+        while let Ty::Named { symbol, type_args } = self.types.get(current).clone() {
+            if !visited.insert(symbol) {
+                break;
+            }
+            let (ctor_opt, base_opt) = match &self.symbols.get(symbol).kind {
+                SymbolKind::Class {
+                    constructor,
+                    base_class,
+                    ..
+                } => (*constructor, *base_class),
+                _ => break,
+            };
+            if let Some(ctor_id) = ctor_opt {
+                let raw_sig = self
+                    .symbols
+                    .get(ctor_id)
+                    .ty
+                    .unwrap_or_else(|| self.types.error());
+                let sub_sig = subtype::substitute_owner_type_args(
+                    self.types,
+                    self.symbols,
+                    symbol,
+                    &type_args,
+                    raw_sig,
+                );
+                if let Ty::Function(fn_ty) = self.types.get(sub_sig).clone() {
+                    return Some((ctor_id, fn_ty));
+                }
+                return None;
+            }
+            let Some(base_ty) = base_opt else {
+                break;
+            };
+            current = subtype::substitute_owner_type_args(
+                self.types,
+                self.symbols,
+                symbol,
+                &type_args,
+                base_ty,
+            );
+        }
+
+        None
+    }
+
+    /// Validates argument count and checks each argument against `fn_ty.params`.
+    fn check_call_args(&mut self, call_span: Span, fn_ty: &FunctionTy, args: &'ast [Argument]) {
+        let has_rest = fn_ty.params.last().is_some_and(|p| p.is_rest);
+        let fixed_params = if has_rest {
+            &fn_ty.params[..fn_ty.params.len() - 1]
+        } else {
+            fn_ty.params.as_slice()
+        };
+
+        let min_args = fixed_params.iter().filter(|p| !p.is_optional).count();
+        let max_args = if has_rest || fn_ty.is_variadic {
+            None
+        } else {
+            Some(fixed_params.len())
+        };
+
+        if args.len() < min_args {
+            self.diagnostics.push(diagnostic::argument_count_mismatch(
+                self.file_id,
+                call_span,
+                format!(
+                    "Expected at least {} argument(s), got {}",
+                    min_args,
+                    args.len()
+                ),
+            ));
+        } else if let Some(max) = max_args {
+            if args.len() > max {
+                self.diagnostics.push(diagnostic::argument_count_mismatch(
+                    self.file_id,
+                    call_span,
+                    format!("Expected at most {} argument(s), got {}", max, args.len()),
+                ));
+            }
+        }
+
+        let mut arg_idx = 0;
+        for param in fixed_params {
+            if arg_idx >= args.len() {
+                break;
+            }
+            let arg = &args[arg_idx];
+            if arg.is_spread {
+                let arr_ty = self.prelude.array_ty(self.types, param.ty);
+                self.check_expr(&arg.expr, arr_ty);
+            } else {
+                self.check_expr(&arg.expr, param.ty);
+            }
+            arg_idx += 1;
+        }
+
+        if has_rest {
+            let rest_param = fn_ty.params.last().expect("has_rest implies non-empty");
+            let elem_ty = self
+                .prelude
+                .as_array(self.types, rest_param.ty)
+                .unwrap_or(rest_param.ty);
+            for arg in &args[arg_idx..] {
+                if arg.is_spread {
+                    self.check_expr(&arg.expr, rest_param.ty);
+                } else {
+                    self.check_expr(&arg.expr, elem_ty);
+                }
+            }
+        } else {
+            for arg in &args[arg_idx..] {
+                self.synth_expr(&arg.expr);
+            }
+        }
+    }
+
+    /// Type-checks a `Struct { field: val, ...spread }` literal instantiation.
+    fn synth_struct_instantiation(
+        &mut self,
+        expr: &'ast Expr,
+        si: &'ast StructInstantiationExpr,
+    ) -> TyId {
+        if si.struct_name.parts.len() > 1 {
+            self.diagnostics.push(diagnostic::undefined_type(
+                self.file_id,
+                si.struct_name.span,
+                &si.struct_name.to_string(),
+            ));
+            return self.types.error();
+        }
+        let ident = &si.struct_name.parts[0];
+        let Some(struct_sym) = self
+            .symbols
+            .lookup(self.state.current_scope, ident.as_str())
+        else {
+            self.diagnostics.push(diagnostic::undefined_type(
+                self.file_id,
+                ident.span,
+                ident.as_str(),
+            ));
+            return self.types.error();
+        };
+
+        let SymbolKind::Struct {
+            type_params,
+            member_scope,
+            ..
+        } = self.symbols.get(struct_sym).kind.clone()
+        else {
+            self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                self.file_id,
+                si.struct_name.span,
+                format!("`{}` is not a `struct` type", ident.as_str()),
+            ));
+            return self.types.error();
+        };
+
+        self.module
+            .set_resolution(expr.id, Resolution::Symbol(struct_sym));
+        self.module.set_span_symbol(ident.span, struct_sym);
+
+        let resolved_args = resolve_type_args_in_scope(
+            self.types,
+            self.symbols,
+            self.prelude,
+            self.module,
+            self.diagnostics,
+            self.const_exprs,
+            self.options,
+            self.file_id,
+            self.root_scope,
+            ident.as_str(),
+            &type_params,
+            si.type_arguments.as_ref().map(|ta| ta.args.as_slice()),
+            si.type_arguments
+                .as_ref()
+                .map_or(si.struct_name.span, |ta| ta.span),
+            self.state.current_scope,
+            self.state.owner_ctx,
+        );
+        if !resolved_args.is_empty() {
+            self.module
+                .set_generic_instantiation(expr.id, resolved_args.clone());
+        }
+
+        let struct_ty = self.types.intern_named(struct_sym, resolved_args.clone());
+        let mut provided: HashSet<String> = HashSet::new();
+        let mut seen_spans: std::collections::HashMap<String, Span> =
+            std::collections::HashMap::new();
+        let mut has_spread = false;
+
+        // Validate each initializer entry in `Struct { ... }`:
+        // - Spread (`...base`): marks `has_spread` and checks the source matches `struct_ty`.
+        // - Field (`name: val` or shorthand `name`): rejects duplicates/unknown/static fields,
+        //   resolves the instantiated field type, and checks the value or matching local binding.
+        for init in &si.fields {
+            match init {
+                StructFieldInit::Spread { expr: sp_expr, .. } => {
+                    has_spread = true;
+                    self.check_expr(sp_expr, struct_ty);
+                }
+                StructFieldInit::Field { name, value, span } => {
+                    let f_name = name.as_str();
+                    if let Some(&prev_span) = seen_spans.get(f_name) {
+                        self.diagnostics.push(diagnostic::duplicate_member(
+                            self.file_id,
+                            name.span,
+                            ident.as_str(),
+                            f_name,
+                            self.file_id,
+                            prev_span,
+                        ));
+                        continue;
+                    }
+                    seen_spans.insert(f_name.to_string(), name.span);
+                    provided.insert(f_name.to_string());
+
+                    let Some(field_sym) = self.symbols.lookup_local(member_scope, f_name) else {
+                        self.diagnostics.push(diagnostic::undefined_member(
+                            self.file_id,
+                            name.span,
+                            ident.as_str(),
+                            f_name,
+                        ));
+                        if let Some(v) = value {
+                            self.synth_expr(v);
+                        }
+                        continue;
+                    };
+
+                    match self.symbols.get(field_sym).kind {
+                        SymbolKind::Field {
+                            is_static: false, ..
+                        } => {}
+                        _ => {
+                            self.diagnostics.push(diagnostic::undefined_member(
+                                self.file_id,
+                                name.span,
+                                ident.as_str(),
+                                f_name,
+                            ));
+                            if let Some(v) = value {
+                                self.synth_expr(v);
+                            }
+                            continue;
+                        }
+                    }
+
+                    let raw_field_ty = self.ensure_var_or_field_typed(field_sym, *span);
+                    let field_ty = subtype::substitute_owner_type_args(
+                        self.types,
+                        self.symbols,
+                        struct_sym,
+                        &resolved_args,
+                        raw_field_ty,
+                    );
+
+                    match value {
+                        Some(val_expr) => {
+                            self.check_expr(val_expr, field_ty);
+                        }
+                        None => {
+                            if let Some(local_sym) =
+                                self.symbols.lookup(self.state.current_scope, f_name)
+                            {
+                                self.module.set_span_symbol(name.span, local_sym);
+                                let local_ty = self.ensure_var_or_field_typed(local_sym, name.span);
+                                self.state.infer.check_assignable(
+                                    self.types,
+                                    self.symbols,
+                                    self.prelude,
+                                    self.diagnostics,
+                                    self.file_id,
+                                    self.options.pointer_width,
+                                    local_ty,
+                                    field_ty,
+                                    name.span,
+                                );
+                            } else {
+                                self.diagnostics.push(diagnostic::undefined_symbol(
+                                    self.file_id,
+                                    name.span,
+                                    f_name,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !has_spread {
+            let defaults = self.struct_default_fields.get(&struct_sym);
+            let mut missing = Vec::new();
+            for (m_name, &m_sym) in self.symbols.scope(member_scope).bindings() {
+                if matches!(
+                    self.symbols.get(m_sym).kind,
+                    SymbolKind::Field {
+                        is_static: false,
+                        ..
+                    }
+                ) {
+                    let has_default = defaults.is_some_and(|set| set.contains(m_name));
+                    if !has_default && !provided.contains(m_name) {
+                        missing.push(m_name.clone());
+                    }
+                }
+            }
+            missing.sort();
+            for m_name in missing {
+                self.diagnostics.push(diagnostic::type_mismatch(
+                    self.file_id,
+                    expr.span,
+                    &format!("field `{}` in `{}` initialization", m_name, ident.as_str()),
+                    "missing field",
+                ));
+            }
+        }
+
+        struct_ty
+    }
+
+    /// Type-checks a template string, verifying every interpolated expression has `.toString()`.
+    fn synth_template_string(&mut self, parts: &'ast [TemplateStringPart]) -> TyId {
+        for part in parts {
+            if let TemplateStringPart::Expr(e) = part {
+                let raw_ty = self.synth_expr(e);
+                let ty = self.state.infer.resolve_shallow(self.types, raw_ty);
+                if !subtype::has_to_string_method(self.types, self.symbols, self.prelude, ty) {
+                    let ty_str = self.types.format_ty(ty, self.symbols);
+                    self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                        self.file_id,
+                        e.span,
+                        format!(
+                            "Expression of type `{}` does not have a `.toString()` method for template interpolation",
+                            ty_str
+                        ),
+                    ));
+                }
+            }
+        }
+        self.types.string()
+    }
+
+    /// Type-checks an array literal `[e1, e2, ...]` with optional expected `Array<T>` or `T[N]` context.
+    ///
+    /// When `expected` is `Array<T>` or `T[N]`, element types are checked contextually (along with
+    /// fixed-length validation when no spread is present). Unannotated empty literals `[]` emit `E2008`.
+    /// Otherwise, elements and spread arrays are synthesized and unified via a common user-defined base
+    /// class or unification into `Array<T>`, then checked against any remaining `expected` type.
+    fn check_array_literal(
+        &mut self,
+        expr: &'ast Expr,
+        elems: &'ast [ArrayElement],
+        expected: Option<TyId>,
+    ) -> TyId {
+        if let Some(exp_ty) = expected {
+            if let Some(exp_elem) = self.prelude.as_array(self.types, exp_ty) {
+                for el in elems {
+                    if el.is_spread {
+                        self.check_expr(&el.expr, exp_ty);
+                    } else {
+                        self.check_expr(&el.expr, exp_elem);
+                    }
+                }
+                return self.record_node_type(expr.id, exp_ty);
+            }
+            if let Ty::FixedArray {
+                elem: exp_elem,
+                len,
+            } = self.types.get(exp_ty).clone()
+            {
+                let has_spread = elems.iter().any(|e| e.is_spread);
+                if !has_spread && elems.len() as u64 != len {
+                    let exp_str = self.types.format_ty(exp_ty, self.symbols);
+                    self.diagnostics.push(diagnostic::type_mismatch(
+                        self.file_id,
+                        expr.span,
+                        &exp_str,
+                        &format!("array literal of length {}", elems.len()),
+                    ));
+                }
+                for el in elems {
+                    if el.is_spread {
+                        self.synth_expr(&el.expr);
+                    } else {
+                        self.check_expr(&el.expr, exp_elem);
+                    }
+                }
+                return self.record_node_type(expr.id, exp_ty);
+            }
+        }
+
+        if elems.is_empty() {
+            self.diagnostics
+                .push(diagnostic::cannot_infer_without_context(
+                self.file_id,
+                expr.span,
+                "Cannot infer element type for empty array literal `[]` without type annotation",
+            ));
+            return self.record_node_type(expr.id, self.types.error());
+        }
+
+        let mut unified_elem: Option<TyId> = None;
+        for el in elems {
+            let el_ty = if el.is_spread {
+                let raw = self.synth_expr(&el.expr);
+                let res = self.state.infer.resolve_shallow(self.types, raw);
+                if let Some(inner) = self.prelude.as_array(self.types, res) {
+                    inner
+                } else if let Ty::FixedArray { elem, .. } = self.types.get(res) {
+                    *elem
+                } else if self.types.is_error(res) {
+                    res
+                } else {
+                    let found = self.types.format_ty(res, self.symbols);
+                    self.diagnostics.push(diagnostic::invalid_cast_or_operator(
+                        self.file_id,
+                        el.span,
+                        format!(
+                            "Spread element in array literal must be an array, found `{}`",
+                            found
+                        ),
+                    ));
+                    self.types.error()
+                }
+            } else {
+                self.synth_expr(&el.expr)
+            };
+
+            let cur = self.state.infer.resolve_shallow(self.types, el_ty);
+            unified_elem = match unified_elem {
+                None => Some(cur),
+                Some(prev) => {
+                    let prev_res = self.state.infer.resolve_shallow(self.types, prev);
+                    if self.types.is_error(prev_res) || self.types.is_error(cur) {
+                        Some(self.types.error())
+                    } else if prev_res == self.types.never() {
+                        Some(cur)
+                    } else if cur == self.types.never() {
+                        Some(prev_res)
+                    } else if let Some(common) = subtype::common_class_base(
+                        self.types,
+                        self.symbols,
+                        self.prelude,
+                        prev_res,
+                        cur,
+                    ) {
+                        Some(common)
+                    } else {
+                        Some(self.unify_resolved_pair(el.span, prev_res, cur))
+                    }
+                }
+            };
+        }
+
+        let elem_ty = unified_elem.unwrap_or_else(|| self.types.error());
+        let arr_ty = if self.types.is_error(elem_ty) {
+            self.types.error()
+        } else {
+            self.prelude.array_ty(self.types, elem_ty)
+        };
+        let out_ty = self.record_node_type(expr.id, arr_ty);
+
+        if let Some(exp_ty) = expected {
+            self.state.infer.check_assignable(
+                self.types,
+                self.symbols,
+                self.prelude,
+                self.diagnostics,
+                self.file_id,
+                self.options.pointer_width,
+                out_ty,
+                exp_ty,
+                expr.span,
+            );
+        }
+        out_ty
+    }
+}
+
+/// Returns the identifier string of a [`MemberProperty`].
+fn member_prop_name(prop: &MemberProperty) -> &str {
+    match prop {
+        MemberProperty::Ident(id) => id.as_str(),
+        MemberProperty::Private(pid) => pid.as_str(),
+    }
+}
+
+/// Returns `true` if `expr` (ignoring parentheses) is a `null` literal.
+fn is_null_literal(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Literal(lit) => matches!(lit.kind, LiteralKind::Null),
+        ExprKind::Parenthesized(inner) => is_null_literal(inner),
+        _ => false,
+    }
+}

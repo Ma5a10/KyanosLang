@@ -322,3 +322,90 @@ pub fn unresolved_import_export(file_id: FileId, span: Span, name: &str) -> Diag
     .with_code(SemaErrorCode::UnresolvedImportExport.as_str())
     .with_primary_label(file_id, span, "not declared in this module")
 }
+
+/// Builds an undefined member error (`E1006`).
+pub fn undefined_member(
+    file_id: FileId,
+    span: Span,
+    ty_name: &str,
+    member_name: &str,
+) -> Diagnostic {
+    Diagnostic::error(format!(
+        "Property or method `{}` does not exist on type `{}`",
+        member_name, ty_name
+    ))
+    .with_code(SemaErrorCode::UndefinedMember.as_str())
+    .with_primary_label(
+        file_id,
+        span,
+        format!("unknown member `{}` on `{}`", member_name, ty_name),
+    )
+}
+
+/// Builds an invalid cast or operator usage error (`E2005`).
+pub fn invalid_cast_or_operator(
+    file_id: FileId,
+    span: Span,
+    message: impl Into<String>,
+) -> Diagnostic {
+    Diagnostic::error(message)
+        .with_code(SemaErrorCode::InvalidCastOrOperator.as_str())
+        .with_primary_span(file_id, span)
+}
+
+/// Builds an argument count mismatch error (`E2006`).
+pub fn argument_count_mismatch(
+    file_id: FileId,
+    span: Span,
+    message: impl Into<String>,
+) -> Diagnostic {
+    Diagnostic::error(message)
+        .with_code(SemaErrorCode::ArgumentCountMismatch.as_str())
+        .with_primary_span(file_id, span)
+}
+
+/// Builds a type inference failure error when context is missing (`E2008`).
+pub fn cannot_infer_without_context(
+    file_id: FileId,
+    span: Span,
+    message: impl Into<String>,
+) -> Diagnostic {
+    Diagnostic::error(message)
+        .with_code(SemaErrorCode::CannotInferWithoutContext.as_str())
+        .with_primary_label(file_id, span, "type annotation or context required")
+}
+
+/// Builds an integer literal out-of-range error (`E2011`).
+pub fn integer_literal_out_of_range(
+    file_id: FileId,
+    span: Span,
+    val: i128,
+    ty_name: &str,
+    min: i128,
+    max: i128,
+) -> Diagnostic {
+    Diagnostic::error(format!(
+        "Integer literal `{}` is out of range for `{}` ({}..={})",
+        val, ty_name, min, max
+    ))
+    .with_code(SemaErrorCode::IntegerLiteralOutOfRange.as_str())
+    .with_primary_label(
+        file_id,
+        span,
+        format!("value `{}` does not fit in `{}`", val, ty_name),
+    )
+}
+
+/// Builds an immutable mutation error (`E3002`).
+pub fn immutable_mutation(file_id: FileId, span: Span, message: impl Into<String>) -> Diagnostic {
+    Diagnostic::error(message)
+        .with_code(SemaErrorCode::ImmutableMutation.as_str())
+        .with_primary_span(file_id, span)
+}
+
+/// Builds an invalid control-flow statement context error (`E3006`).
+pub fn invalid_control_flow(file_id: FileId, span: Span, message: impl Into<String>) -> Diagnostic {
+    Diagnostic::error(message)
+        .with_code(SemaErrorCode::InvalidControlFlowContext.as_str())
+        .with_primary_span(file_id, span)
+}

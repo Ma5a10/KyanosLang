@@ -8,9 +8,10 @@ use kyanos_diag::{FileId, Severity};
 use kyanos_parse::parse;
 use kyanos_sema::{
     analyze, analyze_with_options, PointerWidth, PrimitiveTy, SemaErrorCode, SemaOptions,
-    SemaOutput, SymbolKind, Ty, TyId,
+    SemaOutput, SymbolKind, Ty,
 };
 
+/// Parses `src` and executes semantic analysis on the resulting AST.
 fn run_sema(src: &str) -> SemaOutput {
     let parsed = parse(src);
     assert!(
@@ -21,12 +22,14 @@ fn run_sema(src: &str) -> SemaOutput {
     analyze(&parsed.program, FileId::new(0))
 }
 
+/// Returns `true` if `out` recorded at least one error diagnostic with `code`.
 fn has_error_code(out: &SemaOutput, code: SemaErrorCode) -> bool {
     out.diagnostics()
         .iter()
         .any(|d| d.severity == Severity::Error && d.code == Some(code.as_str()))
 }
 
+/// Verifies forward type references and normalization of `T?`, `T[]`, `object`, and `this`.
 #[test]
 fn test_resolve_forward_refs_and_sugar_normalization() {
     let src = r#"
@@ -104,6 +107,7 @@ class Node {
     );
 }
 
+/// Verifies generic `type` alias expansion and default type parameter substitution.
 #[test]
 fn test_resolve_type_aliases_and_generics() {
     let src = r#"
@@ -142,6 +146,7 @@ function makePair(a: IntPair, b: StrIntPair): void {}
     }
 }
 
+/// Verifies detection of self-referential, mutual, and indirect cyclic `type` aliases (`E2002`).
 #[test]
 fn test_resolve_cyclic_type_aliases() {
     let src = r#"
@@ -160,6 +165,7 @@ type Tree = Tree[];
     assert_eq!(count, 3, "diagnostics: {:?}", out.diagnostics());
 }
 
+/// Verifies class/interface inheritance resolution, implicit `Object` base, `Self` in interfaces, and cycle errors.
 #[test]
 fn test_resolve_inheritance_and_cycles() {
     let src = r#"
@@ -238,6 +244,7 @@ class BadExtends extends S {}
     }
 }
 
+/// Verifies inline value-type recursion detection (`E2004`) while permitting indirection via pointers/arrays/classes.
 #[test]
 fn test_resolve_recursive_value_types_positive_and_negative() {
     let neg_src = r#"
@@ -283,6 +290,7 @@ class ClassNode { next: ClassNode?; }
     );
 }
 
+/// Verifies compile-time constant evaluation for fixed-length array sizes and rejection of invalid/cyclic sizes.
 #[test]
 fn test_resolve_fixed_array_const_eval() {
     let ok_src = r#"
@@ -334,6 +342,7 @@ struct Bad {
     assert_eq!(count, 5, "diagnostics: {:?}", bad_out.diagnostics());
 }
 
+/// Verifies `enum` discriminant auto-increment, constant evaluation, overflow, duplicate, and tag-type errors.
 #[test]
 fn test_resolve_enum_discriminants_and_errors() {
     let ok_src = r#"
@@ -389,6 +398,7 @@ enum BadTag : string {
     assert!(has_error_code(&bad_out, SemaErrorCode::InvalidDeclaration));
 }
 
+/// Verifies field/accessor resolution, type-predicate signatures, extern return defaults, and Pass 3 inferred types.
 #[test]
 fn test_resolve_signatures_fields_accessors_and_predicates() {
     let src = r#"
@@ -418,7 +428,7 @@ extern "C" function free(ptr: rawptr);
         .symbols
         .lookup_member(box_sym, "inferredField")
         .unwrap();
-    assert_eq!(out.model.symbols.get(f1).ty, None);
+    assert_eq!(out.model.symbols.get(f1).ty, Some(out.model.types.f64()));
     let val_acc = out.model.symbols.lookup_member(box_sym, "val").unwrap();
     assert_eq!(
         out.model.symbols.get(val_acc).ty,
@@ -431,7 +441,7 @@ extern "C" function free(ptr: rawptr);
         .symbols
         .lookup_member(s_sym, "inferredStructField")
         .unwrap();
-    assert_eq!(out.model.symbols.get(f2).ty, None);
+    assert_eq!(out.model.symbols.get(f2).ty, Some(out.model.types.f64()));
 
     let infer_ret = out.model.symbols.lookup(root, "inferRet").unwrap();
     match out
@@ -439,7 +449,7 @@ extern "C" function free(ptr: rawptr);
         .types
         .get(out.model.symbols.get(infer_ret).ty.unwrap())
     {
-        Ty::Function(f) => assert_eq!(f.ret, TyId::DUMMY),
+        Ty::Function(f) => assert_eq!(f.ret, out.model.types.i32()),
         other => panic!("expected Function, got {:?}", other),
     }
 
@@ -469,6 +479,7 @@ extern "C" function free(ptr: rawptr);
     }
 }
 
+/// Verifies diagnostic errors for invalid fields, mismatched accessors, missing param types, bad predicates, and invalid generics.
 #[test]
 fn test_resolve_signature_and_type_errors() {
     let src = r#"
@@ -497,6 +508,7 @@ function badGeneric(p: Pair<int>, q: Plain<double>): void {}
     assert!(has_error_code(&out, SemaErrorCode::GenericArgumentError));
 }
 
+/// Verifies local `export` symbol resolution (`E5003` on missing) while skipping cross-module `import`/re-exports.
 #[test]
 fn test_resolve_local_exports_and_skip_imports() {
     let src = r#"
@@ -524,6 +536,7 @@ export { localFn, LOCAL_VAL as PUB_VAL, MissingSym };
     assert_eq!(out.diagnostics().len(), 1);
 }
 
+/// Verifies `usize`/`isize` enum discriminant range checks respect the configured `PointerWidth`.
 #[test]
 fn test_resolve_isize_enum_respects_pointer_width() {
     let src = r#"
@@ -556,6 +569,7 @@ enum PtrEnum : usize {
     ));
 }
 
+/// Verifies `SemanticModel` `NodeId` and `Span` side-table entries populated during declaration and type resolution.
 #[test]
 fn test_resolve_side_table_integrity() {
     let src = r#"
