@@ -76,6 +76,7 @@ version = "0.1.0"
 dependencies = [
  "inkwell",
  "kyanos_ast",
+ "kyanos_diag",
  "kyanos_sema",
 ]
 

@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 kyanos_ast = { workspace = true }
+kyanos_diag = { workspace = true }
 kyanos_sema = { workspace = true }
 
 # Official Windows LLVM archives ship `LLVM-C.lib`/`LLVM-C.dll` with a curated target set,
