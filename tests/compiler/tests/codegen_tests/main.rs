@@ -8,6 +8,7 @@
 //!
 //! All LLVM code generation tests live under `tests/compiler/tests/codegen_tests/`.
 
+mod control_flow_test;
 mod expr_test;
 mod fn_test;
 mod smoke_test;

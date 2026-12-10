@@ -7,12 +7,13 @@
 //! Pass 2 LLVM IR emission for module initialization, functions, and statements.
 
 use kyanos_ast::{
-    BindingTarget, Block, Decl, DeclKind, FunctionDecl, SourceElement, Span, Stmt, StmtKind,
-    VariableStmt,
+    BindingTarget, Block, BreakStmt, ContinueStmt, Decl, DeclKind, DoWhileStmt, Expr, ExprKind,
+    ForInit, ForStmt, FunctionDecl, IfStmt, LabeledStmt, LiteralKind, SourceElement, Span, Stmt,
+    StmtKind, VariableDecl, VariableStmt, WhileStmt,
 };
 use kyanos_sema::{Resolution, SymbolKind, Ty};
 
-use crate::context::{CodegenCtx, CurrentFnState, LocalSlot};
+use crate::context::{BlockBreakTarget, CodegenCtx, CurrentFnState, LocalSlot, LoopTarget};
 use crate::emit_expr::{emit_expr_discard, emit_rvalue};
 use crate::error::CodegenError;
 use crate::mangle;
@@ -95,6 +96,7 @@ fn emit_module_init(ctx: &mut CodegenCtx<'_, '_>) -> Result<(), CodegenError> {
         entry_bb,
     });
     ctx.locals.clear();
+    ctx.clear_fn_control_flow();
 
     // Spill incoming SSA parameters into entry-block `alloca` slots keyed by `SymbolId`.
     let res = (|| -> Result<(), CodegenError> {
@@ -145,6 +147,7 @@ fn emit_module_init(ctx: &mut CodegenCtx<'_, '_>) -> Result<(), CodegenError> {
     })();
 
     ctx.locals.clear();
+    ctx.clear_fn_control_flow();
     ctx.current_fn = None;
     res
 }
@@ -161,7 +164,9 @@ fn emit_global_var_inits(
         match &vd.target {
             BindingTarget::Ident(ident) => {
                 if let Some(init) = &vd.init {
-                    let val = emit_rvalue(ctx, init)?;
+                    let Some(val) = emit_rvalue(ctx, init)? else {
+                        break;
+                    };
                     if ctx.current_block_terminated() {
                         break;
                     }
@@ -268,6 +273,7 @@ fn emit_function<'ctx, 'a>(
         entry_bb,
     });
     ctx.locals.clear();
+    ctx.clear_fn_control_flow();
 
     // Spill incoming SSA parameters into entry-block `alloca` slots keyed by `SymbolId`.
     let res = (|| -> Result<(), CodegenError> {
@@ -361,6 +367,7 @@ fn emit_function<'ctx, 'a>(
     })();
 
     ctx.locals.clear();
+    ctx.clear_fn_control_flow();
     ctx.current_fn = None;
     res
 }
@@ -426,7 +433,9 @@ pub(crate) fn emit_stmt(ctx: &mut CodegenCtx<'_, '_>, stmt: &Stmt) -> Result<(),
                         })?;
                     }
                 } else {
-                    let val = emit_rvalue(ctx, val_expr)?;
+                    let Some(val) = emit_rvalue(ctx, val_expr)? else {
+                        return Ok(());
+                    };
                     // Seal an unterminated trailing block according to the semantic return type.
                     if !ctx.current_block_terminated() {
                         ctx.builder.build_return(Some(&val)).map_err(|err| {
@@ -449,16 +458,13 @@ pub(crate) fn emit_stmt(ctx: &mut CodegenCtx<'_, '_>, stmt: &Stmt) -> Result<(),
         }
         StmtKind::Expr(expr) => emit_expr_discard(ctx, expr),
         StmtKind::Empty | StmtKind::Debugger => Ok(()),
-        StmtKind::If(_)
-        | StmtKind::While(_)
-        | StmtKind::DoWhile(_)
-        | StmtKind::For(_)
-        | StmtKind::Labeled(_)
-        | StmtKind::Break(_)
-        | StmtKind::Continue(_) => Err(CodegenError::unsupported(
-            "control-flow statements are not yet implemented (scheduled for Phase 3)",
-            stmt.span,
-        )),
+        StmtKind::If(if_stmt) => emit_if_stmt(ctx, if_stmt),
+        StmtKind::While(while_stmt) => emit_while_stmt(ctx, while_stmt, Vec::new()),
+        StmtKind::DoWhile(do_while_stmt) => emit_do_while_stmt(ctx, do_while_stmt, Vec::new()),
+        StmtKind::For(for_stmt) => emit_for_stmt(ctx, for_stmt, stmt.span, Vec::new()),
+        StmtKind::Labeled(labeled_stmt) => emit_labeled_stmt(ctx, labeled_stmt),
+        StmtKind::Break(break_stmt) => emit_break_stmt(ctx, break_stmt),
+        StmtKind::Continue(continue_stmt) => emit_continue_stmt(ctx, continue_stmt),
         StmtKind::Switch(_) => Err(CodegenError::unsupported(
             "`switch` statements are not supported in codegen MVP",
             stmt.span,
@@ -482,12 +488,501 @@ pub(crate) fn emit_stmt(ctx: &mut CodegenCtx<'_, '_>, stmt: &Stmt) -> Result<(),
     }
 }
 
+/// Returns `true` when `expr` is a parenthesized or bare boolean `true` literal.
+fn is_const_true_expr(expr: &Expr) -> bool {
+    let mut current = expr;
+    while let ExprKind::Parenthesized(inner) = &current.kind {
+        current = inner;
+    }
+    matches!(
+        &current.kind,
+        ExprKind::Literal(lit) if matches!(lit.kind, LiteralKind::Bool(true))
+    )
+}
+
+/// Emits LLVM IR for an `if` / `else` statement, omitting the merge block when both branches terminate.
+fn emit_if_stmt(ctx: &mut CodegenCtx<'_, '_>, if_stmt: &IfStmt) -> Result<(), CodegenError> {
+    let Some(cond_val_enum) = emit_rvalue(ctx, &if_stmt.condition)? else {
+        return Ok(());
+    };
+    let cond_val = cond_val_enum.into_int_value();
+    let then_bb = ctx.append_block("if_then", if_stmt.then_branch.span)?;
+
+    if let Some(else_branch) = &if_stmt.else_branch {
+        let else_bb = ctx.append_block("if_else", else_branch.span)?;
+        ctx.builder
+            .build_conditional_branch(cond_val, then_bb, else_bb)
+            .map_err(|err| {
+                CodegenError::ir_generation(
+                    format!("failed to emit `if`/`else` conditional branch: {err}"),
+                    if_stmt.span,
+                )
+            })?;
+
+        ctx.builder.position_at_end(then_bb);
+        emit_stmt(ctx, &if_stmt.then_branch)?;
+        let then_end = if ctx.current_block_terminated() {
+            None
+        } else {
+            Some(ctx.current_insert_block(if_stmt.then_branch.span)?)
+        };
+
+        ctx.builder.position_at_end(else_bb);
+        emit_stmt(ctx, else_branch)?;
+        let else_end = if ctx.current_block_terminated() {
+            None
+        } else {
+            Some(ctx.current_insert_block(else_branch.span)?)
+        };
+
+        if then_end.is_none() && else_end.is_none() {
+            return Ok(());
+        }
+
+        let merge_bb = ctx.append_block("if_merge", if_stmt.span)?;
+        if let Some(bb) = then_end {
+            ctx.builder.position_at_end(bb);
+            ctx.builder
+                .build_unconditional_branch(merge_bb)
+                .map_err(|err| {
+                    CodegenError::ir_generation(
+                        format!("failed to branch from `if` then-block: {err}"),
+                        if_stmt.span,
+                    )
+                })?;
+        }
+        if let Some(bb) = else_end {
+            ctx.builder.position_at_end(bb);
+            ctx.builder
+                .build_unconditional_branch(merge_bb)
+                .map_err(|err| {
+                    CodegenError::ir_generation(
+                        format!("failed to branch from `if` else-block: {err}"),
+                        if_stmt.span,
+                    )
+                })?;
+        }
+        ctx.builder.position_at_end(merge_bb);
+    } else {
+        let merge_bb = ctx.append_block("if_merge", if_stmt.span)?;
+        ctx.builder
+            .build_conditional_branch(cond_val, then_bb, merge_bb)
+            .map_err(|err| {
+                CodegenError::ir_generation(
+                    format!("failed to emit `if` conditional branch: {err}"),
+                    if_stmt.span,
+                )
+            })?;
+
+        ctx.builder.position_at_end(then_bb);
+        emit_stmt(ctx, &if_stmt.then_branch)?;
+        ctx.branch_if_unterminated(merge_bb, if_stmt.span)?;
+        ctx.builder.position_at_end(merge_bb);
+    }
+
+    Ok(())
+}
+
+/// Emits a labeled statement, supporting stacked loop labels and `break label` on non-loop statements.
+fn emit_labeled_stmt(
+    ctx: &mut CodegenCtx<'_, '_>,
+    labeled: &LabeledStmt,
+) -> Result<(), CodegenError> {
+    let mut labels = vec![labeled.label.as_str().to_string()];
+    let mut inner: &Stmt = &labeled.statement;
+    while let StmtKind::Labeled(next) = &inner.kind {
+        labels.push(next.label.as_str().to_string());
+        inner = &next.statement;
+    }
+
+    match &inner.kind {
+        StmtKind::While(w) => emit_while_stmt(ctx, w, labels),
+        StmtKind::DoWhile(dw) => emit_do_while_stmt(ctx, dw, labels),
+        StmtKind::For(f) => emit_for_stmt(ctx, f, inner.span, labels),
+        _ => {
+            let after_bb = ctx.append_block("label_after", inner.span)?;
+            let pushed_count = labels.len();
+            for label in labels {
+                ctx.block_break_targets.push(BlockBreakTarget {
+                    label,
+                    break_bb: after_bb,
+                    break_used: false,
+                });
+            }
+
+            let body_res = emit_stmt(ctx, inner);
+            let mut any_break = false;
+            for _ in 0..pushed_count {
+                if let Some(target) = ctx.block_break_targets.pop() {
+                    any_break |= target.break_used;
+                }
+            }
+            body_res?;
+
+            let falls_through = ctx.branch_if_unterminated(after_bb, inner.span)?;
+            if falls_through || any_break {
+                ctx.builder.position_at_end(after_bb);
+            } else {
+                ctx.remove_unused_block(after_bb, inner.span)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Emits LLVM IR for a `while` loop with optional stacked labels and constant-`true` exit elision.
+fn emit_while_stmt(
+    ctx: &mut CodegenCtx<'_, '_>,
+    while_stmt: &WhileStmt,
+    labels: Vec<String>,
+) -> Result<(), CodegenError> {
+    let cond_bb = ctx.append_block("while_cond", while_stmt.span)?;
+    let body_bb = ctx.append_block("while_body", while_stmt.span)?;
+    let after_bb = ctx.append_block("while_after", while_stmt.span)?;
+
+    ctx.branch_if_unterminated(cond_bb, while_stmt.span)?;
+    ctx.builder.position_at_end(cond_bb);
+
+    let has_cond_false_edge = if is_const_true_expr(&while_stmt.condition) {
+        ctx.builder
+            .build_unconditional_branch(body_bb)
+            .map_err(|err| {
+                CodegenError::ir_generation(
+                    format!("failed to emit `while (true)` branch: {err}"),
+                    while_stmt.span,
+                )
+            })?;
+        false
+    } else {
+        let Some(cond_val_enum) = emit_rvalue(ctx, &while_stmt.condition)? else {
+            ctx.remove_unused_block(body_bb, while_stmt.span)?;
+            ctx.remove_unused_block(after_bb, while_stmt.span)?;
+            return Ok(());
+        };
+        ctx.builder
+            .build_conditional_branch(cond_val_enum.into_int_value(), body_bb, after_bb)
+            .map_err(|err| {
+                CodegenError::ir_generation(
+                    format!("failed to emit `while` condition branch: {err}"),
+                    while_stmt.span,
+                )
+            })?;
+        true
+    };
+
+    ctx.loop_stack.push(LoopTarget {
+        labels,
+        continue_bb: cond_bb,
+        break_bb: after_bb,
+        break_used: false,
+        continue_used: false,
+    });
+
+    ctx.builder.position_at_end(body_bb);
+    let body_res = emit_stmt(ctx, &while_stmt.body);
+    let loop_target = ctx.loop_stack.pop().ok_or_else(|| {
+        CodegenError::ir_generation("loop stack underflow in `while`", while_stmt.span)
+    })?;
+    body_res?;
+
+    ctx.branch_if_unterminated(cond_bb, while_stmt.span)?;
+
+    if has_cond_false_edge || loop_target.break_used {
+        ctx.builder.position_at_end(after_bb);
+    } else {
+        ctx.remove_unused_block(after_bb, while_stmt.span)?;
+    }
+
+    Ok(())
+}
+
+/// Emits LLVM IR for a `do..while` loop with optional stacked labels and constant-`true` handling.
+fn emit_do_while_stmt(
+    ctx: &mut CodegenCtx<'_, '_>,
+    do_while: &DoWhileStmt,
+    labels: Vec<String>,
+) -> Result<(), CodegenError> {
+    let body_bb = ctx.append_block("do_body", do_while.span)?;
+    let cond_bb = ctx.append_block("do_cond", do_while.span)?;
+    let after_bb = ctx.append_block("do_after", do_while.span)?;
+
+    ctx.branch_if_unterminated(body_bb, do_while.span)?;
+    ctx.loop_stack.push(LoopTarget {
+        labels,
+        continue_bb: cond_bb,
+        break_bb: after_bb,
+        break_used: false,
+        continue_used: false,
+    });
+
+    ctx.builder.position_at_end(body_bb);
+    let body_res = emit_stmt(ctx, &do_while.body);
+    let loop_target = ctx.loop_stack.pop().ok_or_else(|| {
+        CodegenError::ir_generation("loop stack underflow in `do..while`", do_while.span)
+    })?;
+    body_res?;
+
+    let body_falls_through = ctx.branch_if_unterminated(cond_bb, do_while.span)?;
+    let cond_reachable = body_falls_through || loop_target.continue_used;
+
+    let has_cond_false_edge = if !cond_reachable {
+        ctx.remove_unused_block(cond_bb, do_while.span)?;
+        false
+    } else {
+        ctx.builder.position_at_end(cond_bb);
+        if is_const_true_expr(&do_while.condition) {
+            ctx.builder
+                .build_unconditional_branch(body_bb)
+                .map_err(|err| {
+                    CodegenError::ir_generation(
+                        format!("failed to emit `do..while (true)` backedge: {err}"),
+                        do_while.span,
+                    )
+                })?;
+            false
+        } else if let Some(cond_val_enum) = emit_rvalue(ctx, &do_while.condition)? {
+            ctx.builder
+                .build_conditional_branch(cond_val_enum.into_int_value(), body_bb, after_bb)
+                .map_err(|err| {
+                    CodegenError::ir_generation(
+                        format!("failed to emit `do..while` condition branch: {err}"),
+                        do_while.span,
+                    )
+                })?;
+            true
+        } else {
+            false
+        }
+    };
+
+    if has_cond_false_edge || loop_target.break_used {
+        ctx.builder.position_at_end(after_bb);
+    } else {
+        ctx.remove_unused_block(after_bb, do_while.span)?;
+    }
+
+    Ok(())
+}
+
+/// Emits LLVM IR for a C-style `for` loop (`for..of`/`for..in` return `E6001`).
+fn emit_for_stmt(
+    ctx: &mut CodegenCtx<'_, '_>,
+    for_stmt: &ForStmt,
+    span: Span,
+    labels: Vec<String>,
+) -> Result<(), CodegenError> {
+    let ForStmt::Standard {
+        init,
+        test,
+        update,
+        body,
+    } = for_stmt
+    else {
+        return Err(CodegenError::unsupported(
+            "`for..of` and `for..in` iteration loops are not supported in codegen MVP",
+            span,
+        ));
+    };
+
+    if let Some(for_init) = init {
+        match for_init {
+            ForInit::Let(decls) | ForInit::Const(decls) => {
+                emit_local_var_decls(ctx, decls)?;
+            }
+            ForInit::Expr(exprs) => {
+                for expr in exprs {
+                    if ctx.current_block_terminated() {
+                        break;
+                    }
+                    emit_expr_discard(ctx, expr)?;
+                }
+            }
+        }
+    }
+    if ctx.current_block_terminated() {
+        return Ok(());
+    }
+
+    let cond_bb = ctx.append_block("for_cond", span)?;
+    let body_bb = ctx.append_block("for_body", span)?;
+    let update_bb = ctx.append_block("for_update", span)?;
+    let after_bb = ctx.append_block("for_after", span)?;
+
+    ctx.branch_if_unterminated(cond_bb, span)?;
+    ctx.builder.position_at_end(cond_bb);
+
+    let has_cond_false_edge = match test {
+        Some(test_expr) if !is_const_true_expr(test_expr) => {
+            let Some(cond_val_enum) = emit_rvalue(ctx, test_expr)? else {
+                ctx.remove_unused_block(body_bb, span)?;
+                ctx.remove_unused_block(update_bb, span)?;
+                ctx.remove_unused_block(after_bb, span)?;
+                return Ok(());
+            };
+            ctx.builder
+                .build_conditional_branch(cond_val_enum.into_int_value(), body_bb, after_bb)
+                .map_err(|err| {
+                    CodegenError::ir_generation(
+                        format!("failed to emit `for` condition branch: {err}"),
+                        span,
+                    )
+                })?;
+            true
+        }
+        _ => {
+            ctx.builder
+                .build_unconditional_branch(body_bb)
+                .map_err(|err| {
+                    CodegenError::ir_generation(
+                        format!("failed to emit `for` entry branch: {err}"),
+                        span,
+                    )
+                })?;
+            false
+        }
+    };
+
+    ctx.loop_stack.push(LoopTarget {
+        labels,
+        continue_bb: update_bb,
+        break_bb: after_bb,
+        break_used: false,
+        continue_used: false,
+    });
+
+    ctx.builder.position_at_end(body_bb);
+    let body_res = emit_stmt(ctx, body);
+    let loop_target = ctx
+        .loop_stack
+        .pop()
+        .ok_or_else(|| CodegenError::ir_generation("loop stack underflow in `for`", span))?;
+    body_res?;
+
+    let body_falls_through = ctx.branch_if_unterminated(update_bb, span)?;
+    if body_falls_through || loop_target.continue_used {
+        ctx.builder.position_at_end(update_bb);
+        if let Some(updates) = update {
+            for expr in updates {
+                if ctx.current_block_terminated() {
+                    break;
+                }
+                emit_expr_discard(ctx, expr)?;
+            }
+        }
+        ctx.branch_if_unterminated(cond_bb, span)?;
+    } else {
+        ctx.remove_unused_block(update_bb, span)?;
+    }
+
+    if has_cond_false_edge || loop_target.break_used {
+        ctx.builder.position_at_end(after_bb);
+    } else {
+        ctx.remove_unused_block(after_bb, span)?;
+    }
+
+    Ok(())
+}
+
+/// Emits a branch to the matching enclosing loop or labeled non-loop break target.
+fn emit_break_stmt(ctx: &mut CodegenCtx<'_, '_>, brk: &BreakStmt) -> Result<(), CodegenError> {
+    let target_bb = if let Some(label) = &brk.label {
+        let name = label.as_str();
+        if let Some(loop_target) = ctx
+            .loop_stack
+            .iter_mut()
+            .rev()
+            .find(|t| t.labels.iter().any(|l| l == name))
+        {
+            loop_target.break_used = true;
+            loop_target.break_bb
+        } else if let Some(block_target) = ctx
+            .block_break_targets
+            .iter_mut()
+            .rev()
+            .find(|t| t.label == name)
+        {
+            block_target.break_used = true;
+            block_target.break_bb
+        } else {
+            return Err(CodegenError::semantic_inconsistency(
+                format!("undefined `break` label `{name}`"),
+                brk.span,
+            ));
+        }
+    } else if let Some(loop_target) = ctx.loop_stack.last_mut() {
+        loop_target.break_used = true;
+        loop_target.break_bb
+    } else {
+        return Err(CodegenError::semantic_inconsistency(
+            "`break` statement has no enclosing loop target",
+            brk.span,
+        ));
+    };
+
+    ctx.builder
+        .build_unconditional_branch(target_bb)
+        .map_err(|err| {
+            CodegenError::ir_generation(format!("failed to emit `break` branch: {err}"), brk.span)
+        })?;
+    Ok(())
+}
+
+/// Emits a branch to the matching enclosing loop's `continue` target block.
+fn emit_continue_stmt(
+    ctx: &mut CodegenCtx<'_, '_>,
+    cont: &ContinueStmt,
+) -> Result<(), CodegenError> {
+    let target_bb = if let Some(label) = &cont.label {
+        let name = label.as_str();
+        if let Some(loop_target) = ctx
+            .loop_stack
+            .iter_mut()
+            .rev()
+            .find(|t| t.labels.iter().any(|l| l == name))
+        {
+            loop_target.continue_used = true;
+            loop_target.continue_bb
+        } else {
+            return Err(CodegenError::semantic_inconsistency(
+                format!("undefined `continue` label `{name}`"),
+                cont.span,
+            ));
+        }
+    } else if let Some(loop_target) = ctx.loop_stack.last_mut() {
+        loop_target.continue_used = true;
+        loop_target.continue_bb
+    } else {
+        return Err(CodegenError::semantic_inconsistency(
+            "`continue` statement has no enclosing loop target",
+            cont.span,
+        ));
+    };
+
+    ctx.builder
+        .build_unconditional_branch(target_bb)
+        .map_err(|err| {
+            CodegenError::ir_generation(
+                format!("failed to emit `continue` branch: {err}"),
+                cont.span,
+            )
+        })?;
+    Ok(())
+}
+
 /// Allocates entry-block `alloca` slots and emits initializers for local `let`/`const` bindings.
 fn emit_local_var_stmt(
     ctx: &mut CodegenCtx<'_, '_>,
     vs: &VariableStmt,
 ) -> Result<(), CodegenError> {
-    for vd in &vs.declarations {
+    emit_local_var_decls(ctx, &vs.declarations)
+}
+
+/// Allocates entry-block `alloca` slots and emits initializers for a slice of local declarators.
+fn emit_local_var_decls(
+    ctx: &mut CodegenCtx<'_, '_>,
+    declarations: &[VariableDecl],
+) -> Result<(), CodegenError> {
+    for vd in declarations {
         if ctx.current_block_terminated() {
             break;
         }
@@ -498,7 +993,10 @@ fn emit_local_var_stmt(
                 let basic_ty = ctx.types.lower_basic_type(ty_id, vd.span)?;
 
                 let init_val = match &vd.init {
-                    Some(init_expr) => emit_rvalue(ctx, init_expr)?,
+                    Some(init_expr) => match emit_rvalue(ctx, init_expr)? {
+                        Some(val) => val,
+                        None => break,
+                    },
                     None => basic_ty.const_zero(),
                 };
                 if ctx.current_block_terminated() {

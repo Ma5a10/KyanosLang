@@ -9,7 +9,9 @@
 use inkwell::intrinsics::Intrinsic;
 use inkwell::module::Linkage;
 use inkwell::types::{BasicTypeEnum, IntType};
-use inkwell::values::{BasicMetadataValueEnum, BasicValueEnum, FunctionValue, IntValue, PointerValue};
+use inkwell::values::{
+    BasicMetadataValueEnum, BasicValueEnum, FunctionValue, IntValue, PointerValue,
+};
 use inkwell::{AddressSpace, FloatPredicate, IntPredicate};
 use kyanos_ast::{
     Argument, AssignOp, BinaryOp, BindingTarget, Expr, ExprKind, LiteralKind, PostfixUnaryOp,
@@ -20,11 +22,11 @@ use kyanos_sema::{PrimitiveTy, Resolution, SymbolId, SymbolKind, Ty, TyId};
 use crate::context::{CodegenCtx, LocalSlot};
 use crate::error::CodegenError;
 
-/// Emits LLVM IR for `expr` in R-value position and returns its evaluated [`BasicValueEnum`].
+/// Emits LLVM IR for `expr` in R-value position, returning `None` if `expr` diverges (`never`).
 pub(crate) fn emit_rvalue<'ctx>(
     ctx: &mut CodegenCtx<'ctx, '_>,
     expr: &Expr,
-) -> Result<BasicValueEnum<'ctx>, CodegenError> {
+) -> Result<Option<BasicValueEnum<'ctx>>, CodegenError> {
     // Handle `-N` integer/float literals directly so signed min bounds (e.g. `-128i8`) never overflow.
     if let ExprKind::UnaryPrefix {
         op: PrefixUnaryOp::Minus,
@@ -33,14 +35,14 @@ pub(crate) fn emit_rvalue<'ctx>(
     {
         if let ExprKind::Literal(lit) = &target.kind {
             if let LiteralKind::Integer(int_lit) = &lit.kind {
-                return emit_negated_integer_literal(ctx, expr, int_lit.value);
+                return emit_negated_integer_literal(ctx, expr, int_lit.value).map(Some);
             }
         }
     }
 
     match &expr.kind {
-        ExprKind::Literal(lit) => emit_literal(ctx, expr, &lit.kind),
-        ExprKind::Ident(ident) => emit_ident_load(ctx, expr, ident.as_str()),
+        ExprKind::Literal(lit) => emit_literal(ctx, expr, &lit.kind).map(Some),
+        ExprKind::Ident(ident) => emit_ident_load(ctx, expr, ident.as_str()).map(Some),
         ExprKind::Parenthesized(inner) => emit_rvalue(ctx, inner),
         ExprKind::Sequence(exprs) => {
             let Some((last, init)) = exprs.split_last() else {
@@ -52,10 +54,7 @@ pub(crate) fn emit_rvalue<'ctx>(
             for e in init {
                 emit_expr_discard(ctx, e)?;
                 if ctx.current_block_terminated() {
-                    return Err(CodegenError::ir_generation(
-                        "control flow terminated mid-sequence",
-                        e.span,
-                    ));
+                    return Ok(None);
                 }
             }
             emit_rvalue(ctx, last)
@@ -65,24 +64,29 @@ pub(crate) fn emit_rvalue<'ctx>(
         ExprKind::Binary { op, left, right } => emit_binary(ctx, expr, *op, left, right),
         ExprKind::Assign { op, target, value } => emit_assign(ctx, expr, *op, target, value),
         ExprKind::Cast { expr: inner, .. } => emit_cast(ctx, expr, inner),
-        ExprKind::Sizeof(target) => emit_sizeof(ctx, expr, target),
+        ExprKind::Sizeof(target) => emit_sizeof(ctx, expr, target).map(Some),
         ExprKind::Call {
             callee,
             type_arguments,
             args,
         } => {
             let maybe_val = emit_call(ctx, expr, callee, type_arguments.as_deref(), args)?;
-            maybe_val.ok_or_else(|| {
-                CodegenError::semantic_inconsistency(
+            if maybe_val.is_some() {
+                Ok(maybe_val)
+            } else if ctx.current_block_terminated() {
+                Ok(None)
+            } else {
+                Err(CodegenError::semantic_inconsistency(
                     "`void` call expression cannot be used as a value",
                     expr.span,
-                )
-            })
+                ))
+            }
         }
-        ExprKind::Ternary { .. } => Err(CodegenError::unsupported(
-            "ternary conditional expressions are not yet implemented (scheduled for Phase 3)",
-            expr.span,
-        )),
+        ExprKind::Ternary {
+            condition,
+            then_expr,
+            else_expr,
+        } => emit_ternary(ctx, expr, condition, then_expr, else_expr, true),
         ExprKind::StructInstantiation(_) | ExprKind::New { .. } | ExprKind::Member { .. } => {
             Err(CodegenError::unsupported(
                 "`struct` instantiation and member access are not yet implemented (scheduled for Phase 4)",
@@ -135,6 +139,14 @@ pub(crate) fn emit_expr_discard(
             let _ = emit_call(ctx, expr, callee, type_arguments.as_deref(), args)?;
             Ok(())
         }
+        ExprKind::Ternary {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            let _ = emit_ternary(ctx, expr, condition, then_expr, else_expr, false)?;
+            Ok(())
+        }
         _ => {
             let _ = emit_rvalue(ctx, expr)?;
             Ok(())
@@ -142,11 +154,11 @@ pub(crate) fn emit_expr_discard(
     }
 }
 
-/// Resolves an assignable L-value expression to `(address, llvm_elem_ty, canonical_elem_ty)`.
+/// Resolves an assignable L-value expression to `(address, llvm_elem_ty, canonical_elem_ty)`, or `None` if evaluation diverges.
 pub(crate) fn emit_lvalue<'ctx>(
     ctx: &mut CodegenCtx<'ctx, '_>,
     expr: &Expr,
-) -> Result<(PointerValue<'ctx>, BasicTypeEnum<'ctx>, TyId), CodegenError> {
+) -> Result<Option<(PointerValue<'ctx>, BasicTypeEnum<'ctx>, TyId)>, CodegenError> {
     match &expr.kind {
         ExprKind::Parenthesized(inner) => emit_lvalue(ctx, inner),
         ExprKind::Ident(ident) => {
@@ -154,7 +166,10 @@ pub(crate) fn emit_lvalue<'ctx>(
                 Resolution::Symbol(id) => id,
                 _ => {
                     return Err(CodegenError::semantic_inconsistency(
-                        format!("identifier `{}` does not resolve to a variable symbol", ident.as_str()),
+                        format!(
+                            "identifier `{}` does not resolve to a variable symbol",
+                            ident.as_str()
+                        ),
                         expr.span,
                     ));
                 }
@@ -162,10 +177,10 @@ pub(crate) fn emit_lvalue<'ctx>(
             let sym_ty = ctx.resolve_symbol_type(sym_id, expr.span)?;
             let canon_ty = ctx.canonical_ty(sym_ty, expr.span)?;
             if let Some(slot) = ctx.locals.get(&sym_id).copied() {
-                return Ok((slot.ptr, slot.ty, canon_ty));
+                return Ok(Some((slot.ptr, slot.ty, canon_ty)));
             }
             if let Some(slot) = ctx.globals.get(&sym_id).copied() {
-                return Ok((slot.global.as_pointer_value(), slot.ty, canon_ty));
+                return Ok(Some((slot.global.as_pointer_value(), slot.ty, canon_ty)));
             }
             Err(CodegenError::semantic_inconsistency(
                 format!(
@@ -179,7 +194,10 @@ pub(crate) fn emit_lvalue<'ctx>(
             op: PrefixUnaryOp::Deref,
             target,
         } => {
-            let ptr_val = emit_rvalue(ctx, target)?.into_pointer_value();
+            let Some(ptr_val_enum) = emit_rvalue(ctx, target)? else {
+                return Ok(None);
+            };
+            let ptr_val = ptr_val_enum.into_pointer_value();
             let raw_ptr_ty = ctx.resolve_node_type(target.id, target.span)?;
             let canon_ptr_ty = ctx.canonical_ty(raw_ptr_ty, target.span)?;
             let elem_ty = match ctx.model.types.get(canon_ptr_ty) {
@@ -193,7 +211,7 @@ pub(crate) fn emit_lvalue<'ctx>(
             };
             let canon_elem = ctx.canonical_ty(elem_ty, expr.span)?;
             let elem_llvm_ty = ctx.types.lower_basic_type(canon_elem, expr.span)?;
-            Ok((ptr_val, elem_llvm_ty, canon_elem))
+            Ok(Some((ptr_val, elem_llvm_ty, canon_elem)))
         }
         ExprKind::Member { .. } => Err(CodegenError::unsupported(
             "`struct` member lvalues are not yet implemented (scheduled for Phase 4)",
@@ -220,10 +238,11 @@ fn emit_negated_integer_literal<'ctx>(
     let canon_ty = ctx.canonical_ty(raw_ty, expr.span)?;
     match ctx.model.types.get(canon_ty) {
         Ty::Primitive(prim) if prim.is_integer() => {
-            let int_ty = ctx.types.lower_basic_type(canon_ty, expr.span)?.into_int_type();
-            Ok(int_ty
-                .const_int(raw_magnitude.wrapping_neg(), true)
-                .into())
+            let int_ty = ctx
+                .types
+                .lower_basic_type(canon_ty, expr.span)?
+                .into_int_type();
+            Ok(int_ty.const_int(raw_magnitude.wrapping_neg(), true).into())
         }
         Ty::Primitive(prim) if prim.is_float() => {
             let float_ty = ctx
@@ -251,7 +270,10 @@ fn emit_literal<'ctx>(
             let canon_ty = ctx.canonical_ty(raw_ty, expr.span)?;
             match ctx.model.types.get(canon_ty) {
                 Ty::Primitive(prim) if prim.is_integer() => {
-                    let int_ty = ctx.types.lower_basic_type(canon_ty, expr.span)?.into_int_type();
+                    let int_ty = ctx
+                        .types
+                        .lower_basic_type(canon_ty, expr.span)?
+                        .into_int_type();
                     Ok(int_ty.const_int(int_lit.value, false).into())
                 }
                 Ty::Primitive(prim) if prim.is_float() => {
@@ -284,7 +306,11 @@ fn emit_literal<'ctx>(
                 )),
             }
         }
-        LiteralKind::Bool(val) => Ok(ctx.context.bool_type().const_int(u64::from(*val), false).into()),
+        LiteralKind::Bool(val) => Ok(ctx
+            .context
+            .bool_type()
+            .const_int(u64::from(*val), false)
+            .into()),
         LiteralKind::Char(ch) => Ok(ctx
             .context
             .i32_type()
@@ -379,23 +405,26 @@ fn emit_ident_load<'ctx>(
     ))
 }
 
-/// Emits LLVM IR for prefix unary operators.
+/// Emits LLVM IR for prefix unary operators, returning `None` if evaluation diverges (`never`).
 fn emit_unary_prefix<'ctx>(
     ctx: &mut CodegenCtx<'ctx, '_>,
     expr: &Expr,
     op: PrefixUnaryOp,
     target: &Expr,
-) -> Result<BasicValueEnum<'ctx>, CodegenError> {
+) -> Result<Option<BasicValueEnum<'ctx>>, CodegenError> {
     match op {
         PrefixUnaryOp::Plus => emit_rvalue(ctx, target),
         PrefixUnaryOp::Minus => {
-            let val = emit_rvalue(ctx, target)?;
-            let canon_ty = ctx.canonical_ty(ctx.resolve_node_type(expr.id, expr.span)?, expr.span)?;
+            let Some(val) = emit_rvalue(ctx, target)? else {
+                return Ok(None);
+            };
+            let canon_ty =
+                ctx.canonical_ty(ctx.resolve_node_type(expr.id, expr.span)?, expr.span)?;
             match ctx.model.types.get(canon_ty) {
                 Ty::Primitive(prim) if prim.is_integer() => ctx
                     .builder
                     .build_int_neg(val.into_int_value(), "neg")
-                    .map(Into::into)
+                    .map(|v| Some(v.into()))
                     .map_err(|err| {
                         CodegenError::ir_generation(
                             format!("failed to emit integer negation: {err}"),
@@ -405,7 +434,7 @@ fn emit_unary_prefix<'ctx>(
                 Ty::Primitive(prim) if prim.is_float() => ctx
                     .builder
                     .build_float_neg(val.into_float_value(), "fneg")
-                    .map(Into::into)
+                    .map(|v| Some(v.into()))
                     .map_err(|err| {
                         CodegenError::ir_generation(
                             format!("failed to emit float negation: {err}"),
@@ -419,10 +448,13 @@ fn emit_unary_prefix<'ctx>(
             }
         }
         PrefixUnaryOp::Not => {
-            let val = emit_rvalue(ctx, target)?.into_int_value();
+            let Some(val_enum) = emit_rvalue(ctx, target)? else {
+                return Ok(None);
+            };
+            let val = val_enum.into_int_value();
             ctx.builder
                 .build_not(val, "lnot")
-                .map(Into::into)
+                .map(|v| Some(v.into()))
                 .map_err(|err| {
                     CodegenError::ir_generation(
                         format!("failed to emit logical `!`: {err}"),
@@ -431,10 +463,13 @@ fn emit_unary_prefix<'ctx>(
                 })
         }
         PrefixUnaryOp::BitNot => {
-            let val = emit_rvalue(ctx, target)?.into_int_value();
+            let Some(val_enum) = emit_rvalue(ctx, target)? else {
+                return Ok(None);
+            };
+            let val = val_enum.into_int_value();
             ctx.builder
                 .build_not(val, "bnot")
-                .map(Into::into)
+                .map(|v| Some(v.into()))
                 .map_err(|err| {
                     CodegenError::ir_generation(
                         format!("failed to emit bitwise `~`: {err}"),
@@ -445,13 +480,18 @@ fn emit_unary_prefix<'ctx>(
         PrefixUnaryOp::PreInc => emit_inc_dec(ctx, target, true, true, expr.span),
         PrefixUnaryOp::PreDec => emit_inc_dec(ctx, target, false, true, expr.span),
         PrefixUnaryOp::AddressOf => {
-            let (ptr, _, _) = emit_lvalue(ctx, target)?;
-            Ok(ptr.into())
+            let Some((ptr, _, _)) = emit_lvalue(ctx, target)? else {
+                return Ok(None);
+            };
+            Ok(Some(ptr.into()))
         }
         PrefixUnaryOp::Deref => {
-            let (ptr, elem_ty, _) = emit_lvalue(ctx, expr)?;
+            let Some((ptr, elem_ty, _)) = emit_lvalue(ctx, expr)? else {
+                return Ok(None);
+            };
             ctx.builder
                 .build_load(elem_ty, ptr, "deref")
+                .map(Some)
                 .map_err(|err| {
                     CodegenError::ir_generation(
                         format!("failed to dereference pointer: {err}"),
@@ -470,13 +510,13 @@ fn emit_unary_prefix<'ctx>(
     }
 }
 
-/// Emits LLVM IR for postfix unary operators.
+/// Emits LLVM IR for postfix unary operators, returning `None` if evaluation diverges (`never`).
 fn emit_unary_postfix<'ctx>(
     ctx: &mut CodegenCtx<'ctx, '_>,
     expr: &Expr,
     op: PostfixUnaryOp,
     target: &Expr,
-) -> Result<BasicValueEnum<'ctx>, CodegenError> {
+) -> Result<Option<BasicValueEnum<'ctx>>, CodegenError> {
     match op {
         PostfixUnaryOp::PostInc => emit_inc_dec(ctx, target, true, false, expr.span),
         PostfixUnaryOp::PostDec => emit_inc_dec(ctx, target, false, false, expr.span),
@@ -494,16 +534,15 @@ fn emit_inc_dec<'ctx>(
     is_inc: bool,
     is_prefix: bool,
     span: Span,
-) -> Result<BasicValueEnum<'ctx>, CodegenError> {
-    let (ptr, elem_llvm_ty, elem_ty_id) = emit_lvalue(ctx, target)?;
+) -> Result<Option<BasicValueEnum<'ctx>>, CodegenError> {
+    let Some((ptr, elem_llvm_ty, elem_ty_id)) = emit_lvalue(ctx, target)? else {
+        return Ok(None);
+    };
     let old_val = ctx
         .builder
         .build_load(elem_llvm_ty, ptr, "incdec_old")
         .map_err(|err| {
-            CodegenError::ir_generation(
-                format!("failed to load target for inc/dec: {err}"),
-                span,
-            )
+            CodegenError::ir_generation(format!("failed to load target for inc/dec: {err}"), span)
         })?;
 
     let new_val: BasicValueEnum<'ctx> = match ctx.model.types.get(elem_ty_id) {
@@ -518,10 +557,7 @@ fn emit_inc_dec<'ctx>(
             }
             .map(Into::into)
             .map_err(|err| {
-                CodegenError::ir_generation(
-                    format!("failed to emit integer inc/dec: {err}"),
-                    span,
-                )
+                CodegenError::ir_generation(format!("failed to emit integer inc/dec: {err}"), span)
             })?
         }
         Ty::Primitive(prim) if prim.is_float() => {
@@ -535,10 +571,7 @@ fn emit_inc_dec<'ctx>(
             }
             .map(Into::into)
             .map_err(|err| {
-                CodegenError::ir_generation(
-                    format!("failed to emit float inc/dec: {err}"),
-                    span,
-                )
+                CodegenError::ir_generation(format!("failed to emit float inc/dec: {err}"), span)
             })?
         }
         _ => {
@@ -556,24 +589,20 @@ fn emit_inc_dec<'ctx>(
         )
     })?;
 
-    Ok(if is_prefix { new_val } else { old_val })
+    Ok(Some(if is_prefix { new_val } else { old_val }))
 }
 
-/// Emits LLVM IR for binary expressions (excluding short-circuit `&&`/`||` scheduled for Phase 3).
+/// Emits LLVM IR for binary expressions including short-circuit `&&`/`||`.
 fn emit_binary<'ctx>(
     ctx: &mut CodegenCtx<'ctx, '_>,
     expr: &Expr,
     op: BinaryOp,
     left: &Expr,
     right: &Expr,
-) -> Result<BasicValueEnum<'ctx>, CodegenError> {
+) -> Result<Option<BasicValueEnum<'ctx>>, CodegenError> {
     match op {
-        BinaryOp::LogicalAnd | BinaryOp::LogicalOr => {
-            return Err(CodegenError::unsupported(
-                "short-circuit logical `&&`/`||` is not yet implemented (scheduled for Phase 3)",
-                expr.span,
-            ));
-        }
+        BinaryOp::LogicalAnd => return emit_logical_short_circuit(ctx, expr, left, right, true),
+        BinaryOp::LogicalOr => return emit_logical_short_circuit(ctx, expr, left, right, false),
         BinaryOp::NullCoalescing => {
             return Err(CodegenError::unsupported(
                 "null-coalescing `??` is not supported in codegen MVP",
@@ -585,9 +614,83 @@ fn emit_binary<'ctx>(
 
     let lhs_ty = ctx.canonical_ty(ctx.resolve_node_type(left.id, left.span)?, left.span)?;
     let rhs_ty = ctx.canonical_ty(ctx.resolve_node_type(right.id, right.span)?, right.span)?;
-    let lhs_val = emit_rvalue(ctx, left)?;
-    let rhs_val = emit_rvalue(ctx, right)?;
-    emit_binary_op(ctx, op, lhs_ty, lhs_val, rhs_ty, rhs_val, expr.span)
+    let Some(lhs_val) = emit_rvalue(ctx, left)? else {
+        return Ok(None);
+    };
+    let Some(rhs_val) = emit_rvalue(ctx, right)? else {
+        return Ok(None);
+    };
+    emit_binary_op(ctx, op, lhs_ty, lhs_val, rhs_ty, rhs_val, expr.span).map(Some)
+}
+
+/// Emits short-circuit `&&` (`is_and == true`) or `||` (`is_and == false`) using `phi i1`.
+///
+/// Evaluates `left` first and branches either to `rhs_bb` or directly to `merge_bb` with the
+/// short-circuit constant (`false` for `&&`, `true` for `||`), guaranteeing `right` is never
+/// evaluated when short-circuited. Tracks the actual post-emission insert blocks (`lhs_end_bb`
+/// and `rhs_end_bb`) so nested short-circuit or ternary expressions inside either operand wire into
+/// the `phi` node accurately. If `left` diverges (`never`), returns `Ok(None)` immediately; if
+/// `right` diverges, `merge_bb` is reachable only along the short-circuit edge and yields the
+/// short-circuit constant without a `phi`.
+fn emit_logical_short_circuit<'ctx>(
+    ctx: &mut CodegenCtx<'ctx, '_>,
+    expr: &Expr,
+    left: &Expr,
+    right: &Expr,
+    is_and: bool,
+) -> Result<Option<BasicValueEnum<'ctx>>, CodegenError> {
+    let Some(lhs_val_enum) = emit_rvalue(ctx, left)? else {
+        return Ok(None);
+    };
+    let lhs_bool = lhs_val_enum.into_int_value();
+    let lhs_end_bb = ctx.current_insert_block(left.span)?;
+
+    let (rhs_name, merge_name, short_int) = if is_and {
+        ("land_rhs", "land_merge", 0)
+    } else {
+        ("lor_rhs", "lor_merge", 1)
+    };
+    let rhs_bb = ctx.append_block(rhs_name, expr.span)?;
+    let merge_bb = ctx.append_block(merge_name, expr.span)?;
+    let bool_ty = ctx.context.bool_type();
+    let short_val = bool_ty.const_int(short_int, false);
+
+    if is_and {
+        ctx.builder
+            .build_conditional_branch(lhs_bool, rhs_bb, merge_bb)
+    } else {
+        ctx.builder
+            .build_conditional_branch(lhs_bool, merge_bb, rhs_bb)
+    }
+    .map_err(|err| {
+        CodegenError::ir_generation(format!("failed to emit logical branch: {err}"), expr.span)
+    })?;
+
+    ctx.builder.position_at_end(rhs_bb);
+    let rhs_res = emit_rvalue(ctx, right)?;
+    if let (Some(rhs_val), false) = (rhs_res, ctx.current_block_terminated()) {
+        let rhs_int = rhs_val.into_int_value();
+        let rhs_end_bb = ctx.current_insert_block(right.span)?;
+        ctx.builder
+            .build_unconditional_branch(merge_bb)
+            .map_err(|err| {
+                CodegenError::ir_generation(
+                    format!("failed to branch to logical merge: {err}"),
+                    expr.span,
+                )
+            })?;
+
+        ctx.builder.position_at_end(merge_bb);
+        let phi = ctx.builder.build_phi(bool_ty, "lval").map_err(|err| {
+            CodegenError::ir_generation(format!("failed to emit logical phi: {err}"), expr.span)
+        })?;
+        phi.add_incoming(&[(&short_val, lhs_end_bb), (&rhs_int, rhs_end_bb)]);
+        Ok(Some(phi.as_basic_value()))
+    } else {
+        // RHS diverged, so `merge_bb` has `lhs_end_bb` as its sole predecessor with `short_val`.
+        ctx.builder.position_at_end(merge_bb);
+        Ok(Some(short_val.into()))
+    }
 }
 
 /// Emits an assignment or compound assignment expression, evaluating the lvalue address once.
@@ -597,13 +700,13 @@ fn emit_assign<'ctx>(
     op: AssignOp,
     target: &Expr,
     value: &Expr,
-) -> Result<BasicValueEnum<'ctx>, CodegenError> {
+) -> Result<Option<BasicValueEnum<'ctx>>, CodegenError> {
     match op {
-        AssignOp::LogicalAndAssign | AssignOp::LogicalOrAssign => {
-            return Err(CodegenError::unsupported(
-                "logical compound assignment `&&=`/`||=` is not yet implemented (scheduled for Phase 3)",
-                expr.span,
-            ));
+        AssignOp::LogicalAndAssign => {
+            return emit_logical_assign(ctx, expr, target, value, true);
+        }
+        AssignOp::LogicalOrAssign => {
+            return emit_logical_assign(ctx, expr, target, value, false);
         }
         AssignOp::NullCoalescingAssign => {
             return Err(CodegenError::unsupported(
@@ -614,7 +717,9 @@ fn emit_assign<'ctx>(
         _ => {}
     }
 
-    let (ptr, elem_llvm_ty, lhs_ty) = emit_lvalue(ctx, target)?;
+    let Some((ptr, elem_llvm_ty, lhs_ty)) = emit_lvalue(ctx, target)? else {
+        return Ok(None);
+    };
 
     let stored_val = if let Some(bin_op) = op.to_binary_op() {
         let lhs_val = ctx
@@ -627,20 +732,257 @@ fn emit_assign<'ctx>(
                 )
             })?;
         let rhs_ty = ctx.canonical_ty(ctx.resolve_node_type(value.id, value.span)?, value.span)?;
-        let rhs_val = emit_rvalue(ctx, value)?;
+        let Some(rhs_val) = emit_rvalue(ctx, value)? else {
+            return Ok(None);
+        };
         emit_binary_op(ctx, bin_op, lhs_ty, lhs_val, rhs_ty, rhs_val, expr.span)?
     } else {
-        emit_rvalue(ctx, value)?
+        let Some(rhs_val) = emit_rvalue(ctx, value)? else {
+            return Ok(None);
+        };
+        rhs_val
     };
 
     ctx.builder.build_store(ptr, stored_val).map_err(|err| {
+        CodegenError::ir_generation(format!("failed to store assigned value: {err}"), expr.span)
+    })?;
+
+    Ok(Some(stored_val))
+}
+
+/// Emits short-circuit `&&=` or `||=`, skipping both RHS evaluation and store when short-circuited.
+///
+/// Resolves the lvalue address of `target` once, loads its current `bool` value, and branches to
+/// `merge_bb` on short-circuit (`false` for `&&=`, `true` for `||=`) without evaluating `value`
+/// or emitting a `store`. Along the non-short-circuit `rhs_bb` path, evaluates `value`, stores
+/// the result back to `target` when non-diverging, and merges the final `i1` result in `merge_bb`
+/// via `phi` using the actual post-emission predecessor blocks. If `target` evaluation diverges,
+/// returns `Ok(None)`; if `value` diverges, `merge_bb` receives only the short-circuit constant.
+fn emit_logical_assign<'ctx>(
+    ctx: &mut CodegenCtx<'ctx, '_>,
+    expr: &Expr,
+    target: &Expr,
+    value: &Expr,
+    is_and: bool,
+) -> Result<Option<BasicValueEnum<'ctx>>, CodegenError> {
+    let Some((ptr, elem_llvm_ty, _)) = emit_lvalue(ctx, target)? else {
+        return Ok(None);
+    };
+    let lhs_bool = ctx
+        .builder
+        .build_load(elem_llvm_ty, ptr, "lassign_lhs")
+        .map_err(|err| {
+            CodegenError::ir_generation(
+                format!("failed to load lhs for logical assignment: {err}"),
+                expr.span,
+            )
+        })?
+        .into_int_value();
+    let lhs_end_bb = ctx.current_insert_block(target.span)?;
+
+    let (rhs_name, merge_name, short_int) = if is_and {
+        ("land_assign_rhs", "land_assign_merge", 0)
+    } else {
+        ("lor_assign_rhs", "lor_assign_merge", 1)
+    };
+    let rhs_bb = ctx.append_block(rhs_name, expr.span)?;
+    let merge_bb = ctx.append_block(merge_name, expr.span)?;
+    let bool_ty = ctx.context.bool_type();
+    let short_val = bool_ty.const_int(short_int, false);
+
+    if is_and {
+        ctx.builder
+            .build_conditional_branch(lhs_bool, rhs_bb, merge_bb)
+    } else {
+        ctx.builder
+            .build_conditional_branch(lhs_bool, merge_bb, rhs_bb)
+    }
+    .map_err(|err| {
         CodegenError::ir_generation(
-            format!("failed to store assigned value: {err}"),
+            format!("failed to emit logical assignment branch: {err}"),
             expr.span,
         )
     })?;
 
-    Ok(stored_val)
+    ctx.builder.position_at_end(rhs_bb);
+    let rhs_res = emit_rvalue(ctx, value)?;
+    if let (Some(rhs_val), false) = (rhs_res, ctx.current_block_terminated()) {
+        ctx.builder.build_store(ptr, rhs_val).map_err(|err| {
+            CodegenError::ir_generation(
+                format!("failed to store logical assignment value: {err}"),
+                expr.span,
+            )
+        })?;
+        let rhs_int = rhs_val.into_int_value();
+        let rhs_end_bb = ctx.current_insert_block(value.span)?;
+        ctx.builder
+            .build_unconditional_branch(merge_bb)
+            .map_err(|err| {
+                CodegenError::ir_generation(
+                    format!("failed to branch to logical assignment merge: {err}"),
+                    expr.span,
+                )
+            })?;
+
+        ctx.builder.position_at_end(merge_bb);
+        let phi = ctx
+            .builder
+            .build_phi(bool_ty, "lassign_val")
+            .map_err(|err| {
+                CodegenError::ir_generation(
+                    format!("failed to emit logical assignment phi: {err}"),
+                    expr.span,
+                )
+            })?;
+        phi.add_incoming(&[(&short_val, lhs_end_bb), (&rhs_int, rhs_end_bb)]);
+        Ok(Some(phi.as_basic_value()))
+    } else {
+        // RHS diverged without storing; only the short-circuit edge reaches `merge_bb`.
+        ctx.builder.position_at_end(merge_bb);
+        Ok(Some(short_val.into()))
+    }
+}
+
+/// Emits a ternary conditional `cond ? then_expr : else_expr` with SSA `phi` merging and `void`/`never` support.
+///
+/// Evaluates `condition` first (propagating `Ok(None)` if it diverges), then emits `then_expr` and
+/// `else_expr` into separate `ternary_then` and `ternary_else` blocks. Value production is enabled
+/// only when `want_value` is `true` and the canonical expression type is neither `void` nor `never`.
+/// Depending on which arms reach their end without diverging:
+/// - Both diverge: omits `ternary_merge` and returns `Ok(None)`.
+/// - One arm diverges: connects the sole surviving arm to `ternary_merge` and forwards its value directly.
+/// - Both arms survive: merges them in `ternary_merge` and emits a `phi` node when `produces_value` is `true`.
+fn emit_ternary<'ctx>(
+    ctx: &mut CodegenCtx<'ctx, '_>,
+    expr: &Expr,
+    condition: &Expr,
+    then_expr: &Expr,
+    else_expr: &Expr,
+    want_value: bool,
+) -> Result<Option<BasicValueEnum<'ctx>>, CodegenError> {
+    let raw_ty = ctx.resolve_node_type(expr.id, expr.span)?;
+    let canon_ty = ctx.canonical_ty(raw_ty, expr.span)?;
+    let produces_value =
+        want_value && canon_ty != ctx.model.types.void() && canon_ty != ctx.model.types.never();
+
+    let Some(cond_val_enum) = emit_rvalue(ctx, condition)? else {
+        return Ok(None);
+    };
+    let cond_val = cond_val_enum.into_int_value();
+
+    let then_bb = ctx.append_block("ternary_then", then_expr.span)?;
+    let else_bb = ctx.append_block("ternary_else", else_expr.span)?;
+    ctx.builder
+        .build_conditional_branch(cond_val, then_bb, else_bb)
+        .map_err(|err| {
+            CodegenError::ir_generation(
+                format!("failed to emit ternary conditional branch: {err}"),
+                expr.span,
+            )
+        })?;
+
+    ctx.builder.position_at_end(then_bb);
+    let then_out = emit_ternary_branch(ctx, then_expr, produces_value)?;
+
+    ctx.builder.position_at_end(else_bb);
+    let else_out = emit_ternary_branch(ctx, else_expr, produces_value)?;
+
+    match (then_out, else_out) {
+        (None, None) => Ok(None),
+        (Some((val_opt, pred_bb)), None) | (None, Some((val_opt, pred_bb))) => {
+            let merge_bb = ctx.append_block("ternary_merge", expr.span)?;
+            ctx.builder.position_at_end(pred_bb);
+            ctx.builder
+                .build_unconditional_branch(merge_bb)
+                .map_err(|err| {
+                    CodegenError::ir_generation(
+                        format!("failed to branch from ternary arm to merge: {err}"),
+                        expr.span,
+                    )
+                })?;
+            ctx.builder.position_at_end(merge_bb);
+            Ok(val_opt)
+        }
+        (Some((v1_opt, bb1)), Some((v2_opt, bb2))) => {
+            let merge_bb = ctx.append_block("ternary_merge", expr.span)?;
+            ctx.builder.position_at_end(bb1);
+            ctx.builder
+                .build_unconditional_branch(merge_bb)
+                .map_err(|err| {
+                    CodegenError::ir_generation(
+                        format!("failed to branch from ternary then-arm to merge: {err}"),
+                        then_expr.span,
+                    )
+                })?;
+            ctx.builder.position_at_end(bb2);
+            ctx.builder
+                .build_unconditional_branch(merge_bb)
+                .map_err(|err| {
+                    CodegenError::ir_generation(
+                        format!("failed to branch from ternary else-arm to merge: {err}"),
+                        else_expr.span,
+                    )
+                })?;
+            ctx.builder.position_at_end(merge_bb);
+
+            if produces_value {
+                let (Some(v1), Some(v2)) = (v1_opt, v2_opt) else {
+                    return Err(CodegenError::semantic_inconsistency(
+                        "non-void ternary branch produced no value",
+                        expr.span,
+                    ));
+                };
+                let phi_ty = ctx.types.lower_basic_type(canon_ty, expr.span)?;
+                let phi = ctx.builder.build_phi(phi_ty, "ternary").map_err(|err| {
+                    CodegenError::ir_generation(
+                        format!("failed to emit ternary phi: {err}"),
+                        expr.span,
+                    )
+                })?;
+                phi.add_incoming(&[(&v1, bb1), (&v2, bb2)]);
+                Ok(Some(phi.as_basic_value()))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// Emits one branch of a ternary conditional, returning `(value_if_needed, end_block)` unless the branch diverges.
+///
+/// Evaluates `branch_expr` as an R-value when `produces_value` is `true`, or in discard position via
+/// `emit_expr_discard` otherwise. Returns `Ok(None)` if the branch diverges or terminates the
+/// active block (e.g. via a `never` call or control-flow transfer), and otherwise captures the
+/// builder's actual post-emission insert block (`end_block`) so nested control flow inside the
+/// branch is wired accurately into the parent ternary's merge block.
+fn emit_ternary_branch<'ctx>(
+    ctx: &mut CodegenCtx<'ctx, '_>,
+    branch_expr: &Expr,
+    produces_value: bool,
+) -> Result<
+    Option<(
+        Option<BasicValueEnum<'ctx>>,
+        inkwell::basic_block::BasicBlock<'ctx>,
+    )>,
+    CodegenError,
+> {
+    if produces_value {
+        let Some(val) = emit_rvalue(ctx, branch_expr)? else {
+            return Ok(None);
+        };
+        if ctx.current_block_terminated() {
+            return Ok(None);
+        }
+        let end_bb = ctx.current_insert_block(branch_expr.span)?;
+        Ok(Some((Some(val), end_bb)))
+    } else {
+        emit_expr_discard(ctx, branch_expr)?;
+        if ctx.current_block_terminated() {
+            return Ok(None);
+        }
+        let end_bb = ctx.current_insert_block(branch_expr.span)?;
+        Ok(Some((None, end_bb)))
+    }
 }
 
 /// Dispatches arithmetic, bitwise, shift, exponentiation, and comparison operations on lowered values.
@@ -658,9 +1000,13 @@ fn emit_binary_op<'ctx>(
             emit_arith_op(ctx, op, lhs_ty, lhs_val, rhs_val, span)
         }
         BinaryOp::Pow => emit_pow_op(ctx, lhs_ty, lhs_val, rhs_val, span),
-        BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor => {
-            emit_bitwise_op(ctx, op, lhs_val.into_int_value(), rhs_val.into_int_value(), span)
-        }
+        BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor => emit_bitwise_op(
+            ctx,
+            op,
+            lhs_val.into_int_value(),
+            rhs_val.into_int_value(),
+            span,
+        ),
         BinaryOp::Shl | BinaryOp::Shr | BinaryOp::Ushr => emit_shift_op(
             ctx,
             op,
@@ -669,15 +1015,12 @@ fn emit_binary_op<'ctx>(
             rhs_val.into_int_value(),
             span,
         ),
-        BinaryOp::Lt
-        | BinaryOp::Le
-        | BinaryOp::Gt
-        | BinaryOp::Ge
-        | BinaryOp::Eq
-        | BinaryOp::Ne => emit_cmp_op(ctx, op, lhs_ty, lhs_val, rhs_val, span),
+        BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge | BinaryOp::Eq | BinaryOp::Ne => {
+            emit_cmp_op(ctx, op, lhs_ty, lhs_val, rhs_val, span)
+        }
         BinaryOp::LogicalAnd | BinaryOp::LogicalOr | BinaryOp::NullCoalescing => {
             Err(CodegenError::unsupported(
-                format!("binary operator `{op}` is not supported in Phase 2"),
+                format!("binary operator `{op}` is not supported in codegen MVP"),
                 span,
             ))
         }
@@ -712,10 +1055,7 @@ fn emit_arith_op<'ctx>(
                 _ => unreachable!("non-arithmetic op passed to emit_arith_op"),
             };
             res.map(Into::into).map_err(|err| {
-                CodegenError::ir_generation(
-                    format!("failed to emit integer `{op}`: {err}"),
-                    span,
-                )
+                CodegenError::ir_generation(format!("failed to emit integer `{op}`: {err}"), span)
             })
         }
         Ty::Primitive(prim) if prim.is_float() => {
@@ -730,10 +1070,7 @@ fn emit_arith_op<'ctx>(
                 _ => unreachable!("non-arithmetic op passed to emit_arith_op"),
             };
             res.map(Into::into).map_err(|err| {
-                CodegenError::ir_generation(
-                    format!("failed to emit float `{op}`: {err}"),
-                    span,
-                )
+                CodegenError::ir_generation(format!("failed to emit float `{op}`: {err}"), span)
             })
         }
         Ty::Primitive(PrimitiveTy::String) => Err(CodegenError::unsupported(
@@ -830,7 +1167,9 @@ fn get_or_emit_int_pow_helper<'ctx>(
     let saved_bb = ctx.builder.get_insert_block();
     let fn_name = format!("__ky_pow_{}{}", if is_signed { 'i' } else { 'u' }, bits);
     let fn_ty = int_ty.fn_type(&[int_ty.into(), int_ty.into()], false);
-    let fn_val = ctx.module.add_function(&fn_name, fn_ty, Some(Linkage::Internal));
+    let fn_val = ctx
+        .module
+        .add_function(&fn_name, fn_ty, Some(Linkage::Internal));
 
     let entry_bb = ctx.context.append_basic_block(fn_val, "entry");
     let loop_cond_bb = ctx.context.append_basic_block(fn_val, "loop_cond");
@@ -854,18 +1193,15 @@ fn get_or_emit_int_pow_helper<'ctx>(
 
         ctx.builder.position_at_end(entry_bb);
         // Initialize `res = 1` in entry allocas so `exp == 0` (including `0 ** 0`) yields `1`.
-        let res_ptr = ctx
-            .builder
-            .build_alloca(int_ty, "res")
-            .map_err(|err| CodegenError::ir_generation(format!("pow alloca failed: {err}"), span))?;
-        let base_ptr = ctx
-            .builder
-            .build_alloca(int_ty, "b")
-            .map_err(|err| CodegenError::ir_generation(format!("pow alloca failed: {err}"), span))?;
-        let exp_ptr = ctx
-            .builder
-            .build_alloca(int_ty, "e")
-            .map_err(|err| CodegenError::ir_generation(format!("pow alloca failed: {err}"), span))?;
+        let res_ptr = ctx.builder.build_alloca(int_ty, "res").map_err(|err| {
+            CodegenError::ir_generation(format!("pow alloca failed: {err}"), span)
+        })?;
+        let base_ptr = ctx.builder.build_alloca(int_ty, "b").map_err(|err| {
+            CodegenError::ir_generation(format!("pow alloca failed: {err}"), span)
+        })?;
+        let exp_ptr = ctx.builder.build_alloca(int_ty, "e").map_err(|err| {
+            CodegenError::ir_generation(format!("pow alloca failed: {err}"), span)
+        })?;
 
         ctx.builder
             .build_store(res_ptr, one)
@@ -893,13 +1229,15 @@ fn get_or_emit_int_pow_helper<'ctx>(
                 })?;
 
             ctx.builder.position_at_end(neg_ret_bb);
-            ctx.builder
-                .build_return(Some(&zero))
-                .map_err(|err| CodegenError::ir_generation(format!("pow ret failed: {err}"), span))?;
+            ctx.builder.build_return(Some(&zero)).map_err(|err| {
+                CodegenError::ir_generation(format!("pow ret failed: {err}"), span)
+            })?;
         } else {
             ctx.builder
                 .build_unconditional_branch(loop_cond_bb)
-                .map_err(|err| CodegenError::ir_generation(format!("pow br failed: {err}"), span))?;
+                .map_err(|err| {
+                    CodegenError::ir_generation(format!("pow br failed: {err}"), span)
+                })?;
         }
 
         // Loop condition: continue while remaining exponent bits are non-zero (`e != 0`).
@@ -1022,9 +1360,8 @@ fn emit_bitwise_op<'ctx>(
         BinaryOp::BitXor => ctx.builder.build_xor(lhs, rhs, "xor"),
         _ => unreachable!("non-bitwise op passed to emit_bitwise_op"),
     };
-    res.map(Into::into).map_err(|err| {
-        CodegenError::ir_generation(format!("failed to emit `{op}`: {err}"), span)
-    })
+    res.map(Into::into)
+        .map_err(|err| CodegenError::ir_generation(format!("failed to emit `{op}`: {err}"), span))
 }
 
 /// Emits wrapping bit-shifts (`<<`, `>>`, `>>>`) by width-matching and masking the shift amount.
@@ -1073,12 +1410,13 @@ fn emit_shift_op<'ctx>(
         BinaryOp::Shr => ctx
             .builder
             .build_right_shift(lhs, masked_rhs, is_lhs_signed, "shr"),
-        BinaryOp::Ushr => ctx.builder.build_right_shift(lhs, masked_rhs, false, "ushr"),
+        BinaryOp::Ushr => ctx
+            .builder
+            .build_right_shift(lhs, masked_rhs, false, "ushr"),
         _ => unreachable!("non-shift op passed to emit_shift_op"),
     };
-    res.map(Into::into).map_err(|err| {
-        CodegenError::ir_generation(format!("failed to emit `{op}`: {err}"), span)
-    })
+    res.map(Into::into)
+        .map_err(|err| CodegenError::ir_generation(format!("failed to emit `{op}`: {err}"), span))
 }
 
 /// Emits relational and equality comparisons (`<`, `<=`, `>`, `>=`, `==`, `!=`) returning `i1`.
@@ -1213,7 +1551,10 @@ fn emit_cmp_op<'ctx>(
                 })
         }
         Ty::Named { symbol, .. }
-            if matches!(ctx.model.symbols.get(*symbol).kind, SymbolKind::Struct { .. }) =>
+            if matches!(
+                ctx.model.symbols.get(*symbol).kind,
+                SymbolKind::Struct { .. }
+            ) =>
         {
             Err(CodegenError::unsupported(
                 "`struct` comparison is not yet implemented (scheduled for Phase 4)",
@@ -1232,30 +1573,30 @@ fn emit_cast<'ctx>(
     ctx: &mut CodegenCtx<'ctx, '_>,
     expr: &Expr,
     inner: &Expr,
-) -> Result<BasicValueEnum<'ctx>, CodegenError> {
+) -> Result<Option<BasicValueEnum<'ctx>>, CodegenError> {
     let from_ty = ctx.canonical_ty(ctx.resolve_node_type(inner.id, inner.span)?, inner.span)?;
     let to_ty = ctx.canonical_ty(ctx.resolve_node_type(expr.id, expr.span)?, expr.span)?;
-    let val = emit_rvalue(ctx, inner)?;
+    let Some(val) = emit_rvalue(ctx, inner)? else {
+        return Ok(None);
+    };
 
     if from_ty == to_ty {
-        return Ok(val);
+        return Ok(Some(val));
     }
 
     let target_llvm_ty = ctx.types.lower_basic_type(to_ty, expr.span)?;
     let from_kind = ctx.model.types.get(from_ty).clone();
     let to_kind = ctx.model.types.get(to_ty).clone();
 
-    match (&from_kind, &to_kind) {
+    let casted = match (&from_kind, &to_kind) {
         // Integer <-> Integer
-        (Ty::Primitive(a), Ty::Primitive(b)) if a.is_integer() && b.is_integer() => {
-            emit_int_cast(
-                ctx,
-                val.into_int_value(),
-                a.is_signed_int(),
-                target_llvm_ty.into_int_type(),
-                expr.span,
-            )
-        }
+        (Ty::Primitive(a), Ty::Primitive(b)) if a.is_integer() && b.is_integer() => emit_int_cast(
+            ctx,
+            val.into_int_value(),
+            a.is_signed_int(),
+            target_llvm_ty.into_int_type(),
+            expr.span,
+        )?,
         // Integer -> Float
         (Ty::Primitive(a), Ty::Primitive(b)) if a.is_integer() && b.is_float() => {
             let flt_ty = target_llvm_ty.into_float_type();
@@ -1267,8 +1608,11 @@ fn emit_cast<'ctx>(
                     .build_unsigned_int_to_float(val.into_int_value(), flt_ty, "uitofp")
             };
             res.map(Into::into).map_err(|err| {
-                CodegenError::ir_generation(format!("failed to emit int->float cast: {err}"), expr.span)
-            })
+                CodegenError::ir_generation(
+                    format!("failed to emit int->float cast: {err}"),
+                    expr.span,
+                )
+            })?
         }
         // Float -> Integer
         (Ty::Primitive(a), Ty::Primitive(b)) if a.is_float() && b.is_integer() => {
@@ -1281,8 +1625,11 @@ fn emit_cast<'ctx>(
                     .build_float_to_unsigned_int(val.into_float_value(), int_ty, "fptoui")
             };
             res.map(Into::into).map_err(|err| {
-                CodegenError::ir_generation(format!("failed to emit float->int cast: {err}"), expr.span)
-            })
+                CodegenError::ir_generation(
+                    format!("failed to emit float->int cast: {err}"),
+                    expr.span,
+                )
+            })?
         }
         // Float <-> Float
         (Ty::Primitive(a), Ty::Primitive(b)) if a.is_float() && b.is_float() => {
@@ -1295,14 +1642,14 @@ fn emit_cast<'ctx>(
                 (PrimitiveTy::F64, PrimitiveTy::F32) => {
                     ctx.builder.build_float_trunc(src_flt, dst_ty, "fptrunc")
                 }
-                _ => return Ok(val),
+                _ => return Ok(Some(val)),
             };
             res.map(Into::into).map_err(|err| {
                 CodegenError::ir_generation(
                     format!("failed to emit float->float cast: {err}"),
                     expr.span,
                 )
-            })
+            })?
         }
         // Bool -> Integer
         (Ty::Primitive(PrimitiveTy::Bool), Ty::Primitive(b)) if b.is_integer() => ctx
@@ -1314,8 +1661,11 @@ fn emit_cast<'ctx>(
             )
             .map(Into::into)
             .map_err(|err| {
-                CodegenError::ir_generation(format!("failed to emit bool->int cast: {err}"), expr.span)
-            }),
+                CodegenError::ir_generation(
+                    format!("failed to emit bool->int cast: {err}"),
+                    expr.span,
+                )
+            })?,
         // Char -> Integer (char is unsigned 32-bit scalar)
         (Ty::Primitive(PrimitiveTy::Char), Ty::Primitive(b)) if b.is_integer() => emit_int_cast(
             ctx,
@@ -1323,7 +1673,7 @@ fn emit_cast<'ctx>(
             false,
             target_llvm_ty.into_int_type(),
             expr.span,
-        ),
+        )?,
         // Integer -> Char
         (Ty::Primitive(a), Ty::Primitive(PrimitiveTy::Char)) if a.is_integer() => emit_int_cast(
             ctx,
@@ -1331,12 +1681,12 @@ fn emit_cast<'ctx>(
             a.is_signed_int(),
             target_llvm_ty.into_int_type(),
             expr.span,
-        ),
+        )?,
         // Pointer <-> Pointer (all pointers are opaque `ptr`)
         (
             Ty::Pointer { .. } | Ty::Primitive(PrimitiveTy::Rawptr),
             Ty::Pointer { .. } | Ty::Primitive(PrimitiveTy::Rawptr),
-        ) => Ok(val),
+        ) => val,
         // isize / usize -> Pointer
         (
             Ty::Primitive(PrimitiveTy::Isize | PrimitiveTy::Usize),
@@ -1350,8 +1700,11 @@ fn emit_cast<'ctx>(
             )
             .map(Into::into)
             .map_err(|err| {
-                CodegenError::ir_generation(format!("failed to emit int->ptr cast: {err}"), expr.span)
-            }),
+                CodegenError::ir_generation(
+                    format!("failed to emit int->ptr cast: {err}"),
+                    expr.span,
+                )
+            })?,
         // Pointer -> isize / usize
         (
             Ty::Pointer { .. } | Ty::Primitive(PrimitiveTy::Rawptr),
@@ -1365,13 +1718,19 @@ fn emit_cast<'ctx>(
             )
             .map(Into::into)
             .map_err(|err| {
-                CodegenError::ir_generation(format!("failed to emit ptr->int cast: {err}"), expr.span)
-            }),
-        _ => Err(CodegenError::unsupported(
-            "cast target or source type is not supported in codegen MVP",
-            expr.span,
-        )),
-    }
+                CodegenError::ir_generation(
+                    format!("failed to emit ptr->int cast: {err}"),
+                    expr.span,
+                )
+            })?,
+        _ => {
+            return Err(CodegenError::unsupported(
+                "cast target or source type is not supported in codegen MVP",
+                expr.span,
+            ));
+        }
+    };
+    Ok(Some(casted))
 }
 
 /// Emits an integer resize (`trunc`, `sext`, `zext`, or no-op) to `dst_ty`.
@@ -1427,10 +1786,7 @@ fn emit_sizeof<'ctx>(
     };
 
     let size_bytes = ctx.sizeof_ty(target_ty, expr.span)?;
-    Ok(ctx
-        .pointer_int_type()
-        .const_int(size_bytes, false)
-        .into())
+    Ok(ctx.pointer_int_type().const_int(size_bytes, false).into())
 }
 
 /// Emits a direct top-level function call with left-to-right argument evaluation and default filling.
@@ -1473,7 +1829,10 @@ fn emit_call<'ctx>(
         Resolution::Symbol(id) => id,
         _ => {
             return Err(CodegenError::semantic_inconsistency(
-                format!("callee `{}` did not resolve to a function symbol", callee_ident.as_str()),
+                format!(
+                    "callee `{}` did not resolve to a function symbol",
+                    callee_ident.as_str()
+                ),
                 callee.span,
             ));
         }
@@ -1490,7 +1849,10 @@ fn emit_call<'ctx>(
     })?;
     let fn_decl = ctx.fn_decls.get(&fn_sym).copied().ok_or_else(|| {
         CodegenError::semantic_inconsistency(
-            format!("missing AST declaration for function `{}`", callee_ident.as_str()),
+            format!(
+                "missing AST declaration for function `{}`",
+                callee_ident.as_str()
+            ),
             callee.span,
         )
     })?;
@@ -1507,7 +1869,10 @@ fn emit_call<'ctx>(
     // Evaluate all explicitly supplied arguments left-to-right before binding any defaults.
     let mut arg_vals: Vec<BasicValueEnum<'ctx>> = Vec::with_capacity(fn_decl.params.params.len());
     for arg in args {
-        arg_vals.push(emit_rvalue(ctx, &arg.expr)?);
+        let Some(val) = emit_rvalue(ctx, &arg.expr)? else {
+            return Ok(None);
+        };
+        arg_vals.push(val);
     }
 
     if arg_vals.len() < fn_decl.params.params.len() {
@@ -1530,19 +1895,22 @@ fn emit_call<'ctx>(
 
         // Bind each provided argument into a temporary slot so subsequent default expressions
         // can load earlier parameters via their `SymbolId`.
-        let fill_res = (|| -> Result<(), CodegenError> {
+        let fill_res = (|| -> Result<bool, CodegenError> {
             for (idx, val) in arg_vals.iter().copied().enumerate() {
                 if let BindingTarget::Ident(ident) = &fn_decl.params.params[idx].target {
                     let param_sym = param_syms[idx];
                     let param_ty_id =
                         ctx.resolve_symbol_type(param_sym, fn_decl.params.params[idx].span)?;
-                    let basic_ty =
-                        ctx.types
-                            .lower_basic_type(param_ty_id, fn_decl.params.params[idx].span)?;
+                    let basic_ty = ctx
+                        .types
+                        .lower_basic_type(param_ty_id, fn_decl.params.params[idx].span)?;
                     let tmp_ptr = ctx.create_entry_block_alloca(basic_ty, ident.as_str())?;
                     ctx.builder.build_store(tmp_ptr, val).map_err(|err| {
                         CodegenError::ir_generation(
-                            format!("failed to bind argument `{}` for default eval: {err}", ident.as_str()),
+                            format!(
+                                "failed to bind argument `{}` for default eval: {err}",
+                                ident.as_str()
+                            ),
                             expr.span,
                         )
                     })?;
@@ -1569,7 +1937,9 @@ fn emit_call<'ctx>(
                         expr.span,
                     )
                 })?;
-                let def_val = emit_rvalue(ctx, def_expr)?;
+                let Some(def_val) = emit_rvalue(ctx, def_expr)? else {
+                    return Ok(false);
+                };
                 arg_vals.push(def_val);
 
                 // Bind each evaluated default value too so later defaults can chain off it (e.g. `c = b + 1`).
@@ -1580,7 +1950,10 @@ fn emit_call<'ctx>(
                     let tmp_ptr = ctx.create_entry_block_alloca(basic_ty, ident.as_str())?;
                     ctx.builder.build_store(tmp_ptr, def_val).map_err(|err| {
                         CodegenError::ir_generation(
-                            format!("failed to bind default parameter `{}`: {err}", ident.as_str()),
+                            format!(
+                                "failed to bind default parameter `{}`: {err}",
+                                ident.as_str()
+                            ),
                             param_ast.span,
                         )
                     })?;
@@ -1593,7 +1966,7 @@ fn emit_call<'ctx>(
                     );
                 }
             }
-            Ok(())
+            Ok(true)
         })();
 
         // Always restore outer `ctx.locals` bindings before propagating any error from `fill_res`.
@@ -1607,7 +1980,9 @@ fn emit_call<'ctx>(
                 }
             }
         }
-        fill_res?;
+        if !fill_res? {
+            return Ok(None);
+        }
     }
 
     let meta_args: Vec<BasicMetadataValueEnum<'ctx>> =

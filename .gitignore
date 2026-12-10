@@ -30,6 +30,7 @@ AGENTS.md
 /**/.antlr
 .vscode/**
 /bk
+/plan_docs/**/*.*
 
 # Node.js
 node_modules/

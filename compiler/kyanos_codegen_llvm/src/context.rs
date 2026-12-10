@@ -45,11 +45,20 @@ pub(crate) struct GlobalSlot<'ctx> {
 
 /// Active loop branch targets pushed onto the control-flow stack.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub(crate) struct LoopTarget<'ctx> {
-    pub label: Option<String>,
+    pub labels: Vec<String>,
     pub continue_bb: BasicBlock<'ctx>,
     pub break_bb: BasicBlock<'ctx>,
+    pub break_used: bool,
+    pub continue_used: bool,
+}
+
+/// Active labeled non-loop break target pushed onto the block-break stack.
+#[derive(Debug, Clone)]
+pub(crate) struct BlockBreakTarget<'ctx> {
+    pub label: String,
+    pub break_bb: BasicBlock<'ctx>,
+    pub break_used: bool,
 }
 
 /// Active LLVM function emission state tracked during Pass 2 body generation.
@@ -83,7 +92,7 @@ pub(crate) struct CodegenCtx<'ctx, 'a> {
     pub module_init_fn: Option<FunctionValue<'ctx>>,
     pub module_init_done: Option<GlobalValue<'ctx>>,
     pub loop_stack: Vec<LoopTarget<'ctx>>,
-    pub block_break_targets: HashMap<String, BasicBlock<'ctx>>,
+    pub block_break_targets: Vec<BlockBreakTarget<'ctx>>,
 }
 
 impl<'ctx, 'a> CodegenCtx<'ctx, 'a> {
@@ -125,7 +134,7 @@ impl<'ctx, 'a> CodegenCtx<'ctx, 'a> {
             module_init_fn: None,
             module_init_done: None,
             loop_stack: Vec::new(),
-            block_break_targets: HashMap::new(),
+            block_break_targets: Vec::new(),
         })
     }
 
@@ -293,6 +302,91 @@ impl<'ctx, 'a> CodegenCtx<'ctx, 'a> {
         self.builder
             .get_insert_block()
             .is_some_and(|bb| bb.get_terminator().is_some())
+    }
+
+    /// Returns the active LLVM [`FunctionValue`], or `E6003` when outside a function body.
+    #[inline]
+    pub(crate) fn current_fn_value(&self, span: Span) -> Result<FunctionValue<'ctx>, CodegenError> {
+        self.current_fn.map(|state| state.fn_value).ok_or_else(|| {
+            CodegenError::ir_generation("no active function during IR emission", span)
+        })
+    }
+
+    /// Returns the builder's current insertion [`BasicBlock`], or `E6003` if unset.
+    #[inline]
+    pub(crate) fn current_insert_block(
+        &self,
+        span: Span,
+    ) -> Result<BasicBlock<'ctx>, CodegenError> {
+        self.builder
+            .get_insert_block()
+            .ok_or_else(|| CodegenError::ir_generation("builder has no active basic block", span))
+    }
+
+    /// Appends a new basic block named `name` to the active LLVM function.
+    #[inline]
+    pub(crate) fn append_block(
+        &self,
+        name: &str,
+        span: Span,
+    ) -> Result<BasicBlock<'ctx>, CodegenError> {
+        let fn_val = self.current_fn_value(span)?;
+        Ok(self.context.append_basic_block(fn_val, name))
+    }
+
+    /// Emits an unconditional branch to `target` if the current block is unterminated, returning whether a branch was emitted.
+    pub(crate) fn branch_if_unterminated(
+        &self,
+        target: BasicBlock<'ctx>,
+        span: Span,
+    ) -> Result<bool, CodegenError> {
+        if self.current_block_terminated() {
+            return Ok(false);
+        }
+        self.builder
+            .build_unconditional_branch(target)
+            .map_err(|err| {
+                CodegenError::ir_generation(
+                    format!("failed to emit unconditional branch: {err}"),
+                    span,
+                )
+            })?;
+        Ok(true)
+    }
+
+    /// Removes an unreachable empty basic block with zero predecessors from its parent function.
+    ///
+    /// Callers must ensure `bb` has zero predecessors, zero instructions, and is not the builder's
+    /// active insertion block.
+    pub(crate) fn remove_unused_block(
+        &self,
+        bb: BasicBlock<'ctx>,
+        span: Span,
+    ) -> Result<(), CodegenError> {
+        if self.builder.get_insert_block() == Some(bb) {
+            return Err(CodegenError::ir_generation(
+                "cannot remove the currently active insertion block",
+                span,
+            ));
+        }
+        if bb.get_first_instruction().is_some() || bb.get_first_use().is_some() {
+            return Err(CodegenError::ir_generation(
+                "cannot remove non-empty or referenced basic block",
+                span,
+            ));
+        }
+        // Verified above that `bb` is not the active insert block, has no instructions,
+        // and has no uses/predecessors.
+        bb.remove_from_function().map_err(|()| {
+            CodegenError::ir_generation("failed to remove unused basic block from function", span)
+        })
+    }
+
+    /// Clears per-function loop and labeled-block control-flow stacks.
+    #[inline]
+    pub(crate) fn clear_fn_control_flow(&mut self) {
+        self.loop_stack.clear();
+        self.block_break_targets.clear();
     }
 
     /// Returns the LLVM integer type matching the configured pointer width (`isize` / `size_t`).

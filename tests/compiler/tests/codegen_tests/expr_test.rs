@@ -512,25 +512,24 @@ function test_misc(): int {
         .expect("scoping and zero-init JIT execution should succeed");
 }
 
-/// Verifies Phase 3 and non-MVP constructs emit `E6001` cleanly with a valid source span.
+/// Verifies Phase 4 and non-MVP constructs emit `E6001` cleanly with a valid source span.
 #[test]
-fn test_phase3_and_non_mvp_constructs_emit_e6001() {
+fn test_phase4_and_non_mvp_constructs_emit_e6001() {
     let cases = [
-        ("function f(x: int): int { if (x > 0) { return 1; } return 0; }\n", "if"),
-        ("function f(x: int): void { while (x > 0) { x--; } }\n", "while"),
-        ("function f(a: bool, b: bool): bool { return a && b; }\n", "&&"),
-        ("function f(a: bool, b: bool): bool { return a || b; }\n", "||"),
-        ("function f(c: bool): int { return c ? 1 : 2; }\n", "ternary"),
-        ("function f(a: bool, b: bool): bool { a &&= b; return a; }\n", "&&="),
         ("function f(): string { return \"hi\"; }\n", "string"),
         ("struct S { x: int; }\n", "struct"),
         ("class C { x: int = 1; }\n", "class"),
+        (
+            "function f(x: int): int { switch (x) { case 1: return 10; default: return 20; } }\n",
+            "switch",
+        ),
+        ("function f(): void { defer {}; }\n", "defer"),
     ];
 
     for (src, label) in cases {
         let (_sources, fid, program, sema_out) = analyze_source(src);
         let err = compile_to_ir(&program, &sema_out.model)
-            .expect_err(&format!("{label} should emit E6001 in Phase 2"));
+            .expect_err(&format!("{label} should emit E6001 in Phase 3"));
         assert_eq!(err.code, CodegenErrorCode::UnsupportedFeature, "{label}");
         assert_eq!(err.file_id, Some(fid), "{label}");
         let span = err.span.expect("E6001 should carry a span");

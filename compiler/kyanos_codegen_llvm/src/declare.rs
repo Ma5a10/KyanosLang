@@ -7,7 +7,9 @@
 //! Pass 1 LLVM declaration pass for module init helpers, functions, and globals.
 
 use inkwell::module::Linkage;
-use kyanos_ast::{BindingTarget, Decl, DeclKind, FunctionDecl, SourceElement, StmtKind, VariableStmt};
+use kyanos_ast::{
+    BindingTarget, Decl, DeclKind, FunctionDecl, SourceElement, StmtKind, VariableStmt,
+};
 use kyanos_sema::{Resolution, Ty};
 
 use crate::context::{CodegenCtx, GlobalSlot};
@@ -61,18 +63,6 @@ pub(crate) fn declare_module<'ctx, 'a>(ctx: &mut CodegenCtx<'ctx, 'a>) -> Result
                         stmt.span,
                     ));
                 }
-                StmtKind::If(_)
-                | StmtKind::While(_)
-                | StmtKind::DoWhile(_)
-                | StmtKind::For(_)
-                | StmtKind::Labeled(_)
-                | StmtKind::Break(_)
-                | StmtKind::Continue(_) => {
-                    return Err(CodegenError::unsupported(
-                        "control-flow statements are not yet implemented (scheduled for Phase 3)",
-                        stmt.span,
-                    ));
-                }
                 StmtKind::Error => {
                     return Err(CodegenError::semantic_inconsistency(
                         "cannot generate code for parser error statement",
@@ -90,9 +80,9 @@ pub(crate) fn declare_module<'ctx, 'a>(ctx: &mut CodegenCtx<'ctx, 'a>) -> Result
 /// Declares the idempotency guard global and synthesized `__kyanos_module_init` function.
 fn declare_module_init_symbols(ctx: &mut CodegenCtx<'_, '_>) {
     let bool_ty = ctx.context.bool_type();
-    let done_global =
-        ctx.module
-            .add_global(bool_ty, None, mangle::MODULE_INIT_DONE_GLOBAL);
+    let done_global = ctx
+        .module
+        .add_global(bool_ty, None, mangle::MODULE_INIT_DONE_GLOBAL);
     done_global.set_linkage(Linkage::Internal);
     done_global.set_initializer(&bool_ty.const_zero());
     done_global.set_constant(false);
