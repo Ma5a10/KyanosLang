@@ -1305,9 +1305,34 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                     );
                     return to_ty;
                 }
-                Ty::Primitive(PrimitiveTy::Char)
-                | Ty::Pointer { .. }
-                | Ty::Primitive(PrimitiveTy::Rawptr) => return to_ty,
+                Ty::Primitive(PrimitiveTy::Char) => {
+                    let u32_ty = self.types.u32();
+                    let _ = self.state.infer.unify(
+                        self.types,
+                        self.symbols,
+                        self.diagnostics,
+                        self.file_id,
+                        self.options.pointer_width,
+                        from_ty,
+                        u32_ty,
+                        expr.span,
+                    );
+                    return to_ty;
+                }
+                Ty::Pointer { .. } | Ty::Primitive(PrimitiveTy::Rawptr) => {
+                    let usize_ty = self.types.usize();
+                    let _ = self.state.infer.unify(
+                        self.types,
+                        self.symbols,
+                        self.diagnostics,
+                        self.file_id,
+                        self.options.pointer_width,
+                        from_ty,
+                        usize_ty,
+                        expr.span,
+                    );
+                    return to_ty;
+                }
                 _ => {}
             }
         }

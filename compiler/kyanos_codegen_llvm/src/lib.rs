@@ -7,6 +7,9 @@
 //! LLVM IR code generation and JIT execution backend for the Kyanos programming language.
 
 mod context;
+mod declare;
+mod emit_expr;
+mod emit_stmt;
 pub mod error;
 pub mod jit;
 pub mod mangle;
@@ -16,7 +19,7 @@ use inkwell::context::Context;
 use inkwell::module::Module;
 use inkwell::values::ValueKind;
 use inkwell::OptimizationLevel;
-use kyanos_ast::{DeclKind, Program, SourceElement, Span, StmtKind};
+use kyanos_ast::{Program, Span};
 use kyanos_sema::{FunctionTy, PointerWidth, SemanticModel, TyId};
 
 use crate::context::CodegenCtx;
@@ -261,7 +264,7 @@ impl CodeGenerator {
         })
     }
 
-    /// Builds an internal [`CodegenCtx`], runs Phase 1 validation, and optionally verifies IR.
+    /// Builds an internal [`CodegenCtx`], runs declaration and emission passes, and optionally verifies IR.
     fn build_module<'ctx, 'a>(
         &self,
         context: &'ctx Context,
@@ -270,7 +273,8 @@ impl CodeGenerator {
         verify: bool,
     ) -> Result<CodegenCtx<'ctx, 'a>, CodegenError> {
         let mut ctx = CodegenCtx::new(context, program, model, self.options.clone())?;
-        emit_program_phase1(&mut ctx).map_err(|err| ctx.attach_file(err))?;
+        declare::declare_module(&mut ctx).map_err(|err| ctx.attach_file(err))?;
+        emit_stmt::emit_module_bodies(&mut ctx).map_err(|err| ctx.attach_file(err))?;
         if verify {
             ctx.verify()?;
         }
@@ -304,123 +308,6 @@ fn attach_entry_file(mut err: CodegenError, model: &SemanticModel) -> CodegenErr
         }
     }
     err
-}
-
-/// Validates top-level program elements for Phase 1, emitting `E6001`/`E6002` on unsupported items.
-fn emit_program_phase1(ctx: &mut CodegenCtx<'_, '_>) -> Result<(), CodegenError> {
-    for element in &ctx.program.elements {
-        match element {
-            SourceElement::Import(imp) => {
-                return Err(CodegenError::unsupported(
-                    "`import` declarations are not supported in codegen MVP",
-                    imp.span,
-                ));
-            }
-            SourceElement::Export(exp) => {
-                return Err(CodegenError::unsupported(
-                    "`export` declarations are not supported in codegen MVP",
-                    exp.span,
-                ));
-            }
-            SourceElement::Decl(decl) => match &decl.kind {
-                DeclKind::TypeAlias(_) => {}
-                DeclKind::Class(_) => {
-                    return Err(CodegenError::unsupported(
-                        "`class` declarations are not supported in codegen MVP",
-                        decl.span,
-                    ));
-                }
-                DeclKind::Interface(_) => {
-                    return Err(CodegenError::unsupported(
-                        "`interface` declarations are not supported in codegen MVP",
-                        decl.span,
-                    ));
-                }
-                DeclKind::Enum(_) => {
-                    return Err(CodegenError::unsupported(
-                        "`enum` declarations are not supported in codegen MVP",
-                        decl.span,
-                    ));
-                }
-                DeclKind::Using(_) => {
-                    return Err(CodegenError::unsupported(
-                        "`using` declarations are not supported in codegen MVP",
-                        decl.span,
-                    ));
-                }
-                DeclKind::ExternBlock(_) | DeclKind::SingleExtern(_) => {
-                    return Err(CodegenError::unsupported(
-                        "`extern` C-FFI declarations are not supported in codegen MVP",
-                        decl.span,
-                    ));
-                }
-                DeclKind::Function(_) => {
-                    return Err(CodegenError::unsupported(
-                        "function code generation is not yet implemented (scheduled for Phase 2)",
-                        decl.span,
-                    ));
-                }
-                DeclKind::Struct(_) => {
-                    return Err(CodegenError::unsupported(
-                        "`struct` code generation is not yet implemented (scheduled for Phase 4)",
-                        decl.span,
-                    ));
-                }
-                DeclKind::Variable(_) => {
-                    return Err(CodegenError::unsupported(
-                        "global variable code generation is not yet implemented (scheduled for Phase 2)",
-                        decl.span,
-                    ));
-                }
-                DeclKind::Error => {
-                    return Err(CodegenError::semantic_inconsistency(
-                        "cannot generate code for parser error declaration",
-                        decl.span,
-                    ));
-                }
-            },
-            SourceElement::Stmt(stmt) => match &stmt.kind {
-                StmtKind::Empty => {}
-                StmtKind::Using(_) => {
-                    return Err(CodegenError::unsupported(
-                        "`using` statements are not supported in codegen MVP",
-                        stmt.span,
-                    ));
-                }
-                StmtKind::Defer(_) => {
-                    return Err(CodegenError::unsupported(
-                        "`defer` statements are not supported in codegen MVP",
-                        stmt.span,
-                    ));
-                }
-                StmtKind::Unsafe(_) => {
-                    return Err(CodegenError::unsupported(
-                        "`unsafe` blocks are not supported in codegen MVP",
-                        stmt.span,
-                    ));
-                }
-                StmtKind::Switch(_) => {
-                    return Err(CodegenError::unsupported(
-                        "`switch` statements are not supported in codegen MVP",
-                        stmt.span,
-                    ));
-                }
-                StmtKind::Error => {
-                    return Err(CodegenError::semantic_inconsistency(
-                        "cannot generate code for parser error statement",
-                        stmt.span,
-                    ));
-                }
-                _ => {
-                    return Err(CodegenError::unsupported(
-                        "top-level statement code generation is not yet implemented (scheduled for Phase 2)",
-                        stmt.span,
-                    ));
-                }
-            },
-        }
-    }
-    Ok(())
 }
 
 /// Builds and verifies a minimal LLVM module with `add(i32, i32) -> i32` and `main() -> i32`.

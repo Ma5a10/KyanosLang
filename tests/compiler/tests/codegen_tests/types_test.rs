@@ -307,16 +307,13 @@ fn test_unsupported_top_level_constructs_emit_e6001_diagnostic() {
         ("class Foo { x: int = 1; }\n", "class"),
         ("interface Drawable { draw(): void; }\n", "interface"),
         ("enum Color { Red, Blue }\n", "enum"),
-        (
-            "function add(a: int, b: int): int { return a + b; }\n",
-            "function",
-        ),
+        ("struct Point { x: int; }\n", "struct"),
     ];
 
     for (src, label) in cases {
         let (sources, fid, program, sema_out) = analyze_source(src);
         let err = compile_to_ir(&program, &sema_out.model)
-            .expect_err(&format!("{label} should emit E6001 in Phase 1"));
+            .expect_err(&format!("{label} should emit E6001 in Phase 2"));
         assert_eq!(err.code, CodegenErrorCode::UnsupportedFeature);
         assert_eq!(err.file_id, Some(fid));
         let span = err.span.expect("E6001 should carry a source span");

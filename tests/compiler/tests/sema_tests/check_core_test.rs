@@ -569,3 +569,55 @@ function main(): int {
         is_global: false,
     };
 }
+
+/// Verifies integer literals cast directly to `char`, `rawptr`, or `*T` bind to `u32`/`usize` instead of `double`.
+#[test]
+fn test_cast_int_literal_to_char_and_pointer_binds_integer_type() {
+    let ok_src = r#"
+function test(): char {
+    let c: char = 65 as char;
+    let p: rawptr = 0 as rawptr;
+    let q: *int = 4096 as *int;
+    return c;
+}
+"#;
+    let parsed = parse(ok_src);
+    assert!(!parsed.has_errors());
+    let out = analyze(&parsed.program, FileId::new(0));
+    assert!(
+        !out.has_errors(),
+        "unexpected diagnostics: {:?}",
+        out.diagnostics()
+    );
+    assert_no_unresolved_or_error_nodes(&out);
+
+    // Ensure no node inside `test()` fell back to `f64`.
+    let entry = out.model.entry_module().unwrap();
+    for ty_opt in entry.node_types() {
+        if let Some(ty) = ty_opt {
+            assert_ne!(
+                *ty,
+                out.model.types.f64(),
+                "integer literal in char/pointer cast must not default to f64"
+            );
+        }
+    }
+
+    // Verify `u32` (`65`) and `usize` (`0`, `4096`) are recorded as concrete inner literal types.
+    let recorded_tys: Vec<_> = entry.node_types().iter().flatten().copied().collect();
+    assert!(recorded_tys.contains(&out.model.types.u32()));
+    assert!(recorded_tys.contains(&out.model.types.usize()));
+
+    // Negative integer literal cast to `char` should fail range check against `u32`.
+    let bad_src = r#"
+function bad(): char {
+    return (-1) as char;
+}
+"#;
+    let bad_out = run_sema(bad_src);
+    assert!(
+        has_error_code(&bad_out, SemaErrorCode::IntegerLiteralOutOfRange),
+        "expected IntegerLiteralOutOfRange, got: {:?}",
+        bad_out.diagnostics()
+    );
+}
