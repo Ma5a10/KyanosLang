@@ -6,20 +6,22 @@
 
 //! Pass 2 LLVM IR emission for module initialization, functions, and statements.
 
+use inkwell::values::FunctionValue;
 use kyanos_ast::{
     BindingTarget, Block, BreakStmt, ContinueStmt, Decl, DeclKind, DoWhileStmt, Expr, ExprKind,
-    ForInit, ForStmt, FunctionDecl, IfStmt, LabeledStmt, LiteralKind, SourceElement, Span, Stmt,
-    StmtKind, VariableDecl, VariableStmt, WhileStmt,
+    ForInit, ForStmt, FunctionDecl, IfStmt, LabeledStmt, LiteralKind, Parameter, SourceElement,
+    Span, Stmt, StmtKind, VariableDecl, VariableStmt, WhileStmt,
 };
-use kyanos_sema::{Resolution, SymbolKind, Ty};
+use kyanos_sema::{Resolution, SymbolId, SymbolKind, Ty, TyId};
 
 use crate::context::{BlockBreakTarget, CodegenCtx, CurrentFnState, LocalSlot, LoopTarget};
 use crate::emit_expr::{emit_expr_discard, emit_rvalue};
+use crate::emit_struct::{emit_struct_members, emit_struct_static_field_inits};
 use crate::error::CodegenError;
 use crate::mangle;
 use crate::types::LoweredType;
 
-/// Emits LLVM IR bodies for `__kyanos_module_init` and all top-level functions.
+/// Emits LLVM IR bodies for `__kyanos_module_init`, `struct` members, and all top-level functions.
 pub(crate) fn emit_module_bodies<'ctx, 'a>(
     ctx: &mut CodegenCtx<'ctx, 'a>,
 ) -> Result<(), CodegenError> {
@@ -27,15 +29,17 @@ pub(crate) fn emit_module_bodies<'ctx, 'a>(
 
     for element in &ctx.program.elements {
         match element {
-            SourceElement::Decl(decl) => {
-                if let DeclKind::Function(func) = &decl.kind {
-                    emit_function(ctx, decl, func)?;
-                }
-            }
+            SourceElement::Decl(decl) => match &decl.kind {
+                DeclKind::Function(func) => emit_function(ctx, decl, func)?,
+                DeclKind::Struct(st) => emit_struct_members(ctx, decl, st)?,
+                _ => {}
+            },
             SourceElement::Stmt(stmt) => {
                 if let StmtKind::Decl(decl) = &stmt.kind {
-                    if let DeclKind::Function(func) = &decl.kind {
-                        emit_function(ctx, decl, func)?;
+                    match &decl.kind {
+                        DeclKind::Function(func) => emit_function(ctx, decl, func)?,
+                        DeclKind::Struct(st) => emit_struct_members(ctx, decl, st)?,
+                        _ => {}
                     }
                 }
             }
@@ -94,29 +98,30 @@ fn emit_module_init(ctx: &mut CodegenCtx<'_, '_>) -> Result<(), CodegenError> {
         fn_value: init_fn,
         ret_ty: ctx.model.types.void(),
         entry_bb,
+        this_slot: None,
     });
     ctx.locals.clear();
     ctx.clear_fn_control_flow();
 
-    // Spill incoming SSA parameters into entry-block `alloca` slots keyed by `SymbolId`.
+    // Emit module-level variable/static-field initializers and top-level statements in source order.
     let res = (|| -> Result<(), CodegenError> {
         for element in &ctx.program.elements {
             if ctx.current_block_terminated() {
                 break;
             }
             match element {
-                SourceElement::Decl(decl) => {
-                    if let DeclKind::Variable(vs) = &decl.kind {
-                        emit_global_var_inits(ctx, vs)?;
-                    }
-                }
+                SourceElement::Decl(decl) => match &decl.kind {
+                    DeclKind::Variable(vs) => emit_global_var_inits(ctx, vs)?,
+                    DeclKind::Struct(st) => emit_struct_static_field_inits(ctx, st)?,
+                    _ => {}
+                },
                 SourceElement::Stmt(stmt) => match &stmt.kind {
                     StmtKind::Variable(vs) => emit_global_var_inits(ctx, vs)?,
-                    StmtKind::Decl(decl) => {
-                        if let DeclKind::Variable(vs) = &decl.kind {
-                            emit_global_var_inits(ctx, vs)?;
-                        }
-                    }
+                    StmtKind::Decl(decl) => match &decl.kind {
+                        DeclKind::Variable(vs) => emit_global_var_inits(ctx, vs)?,
+                        DeclKind::Struct(st) => emit_struct_static_field_inits(ctx, st)?,
+                        _ => {}
+                    },
                     StmtKind::Empty => {}
                     _ => emit_stmt(ctx, stmt)?,
                 },
@@ -271,51 +276,21 @@ fn emit_function<'ctx, 'a>(
         fn_value: fn_val,
         ret_ty,
         entry_bb,
+        this_slot: None,
     });
     ctx.locals.clear();
     ctx.clear_fn_control_flow();
 
     // Spill incoming SSA parameters into entry-block `alloca` slots keyed by `SymbolId`.
     let res = (|| -> Result<(), CodegenError> {
-        for (idx, (param_ast, &param_sym)) in
-            func.params.params.iter().zip(param_syms.iter()).enumerate()
-        {
-            match &param_ast.target {
-                BindingTarget::Ident(ident) => {
-                    let param_ty_id = ctx.resolve_symbol_type(param_sym, param_ast.span)?;
-                    let basic_ty = ctx.types.lower_basic_type(param_ty_id, param_ast.span)?;
-                    let slot_ptr = ctx.create_entry_block_alloca(basic_ty, ident.as_str())?;
-                    let param_val = fn_val.get_nth_param(idx as u32).ok_or_else(|| {
-                        CodegenError::ir_generation(
-                            format!("missing LLVM parameter #{idx} on `{}`", func.name.as_str()),
-                            param_ast.span,
-                        )
-                    })?;
-                    ctx.builder
-                        .build_store(slot_ptr, param_val)
-                        .map_err(|err| {
-                            CodegenError::ir_generation(
-                                format!("failed to spill parameter `{}`: {err}", ident.as_str()),
-                                param_ast.span,
-                            )
-                        })?;
-                    ctx.locals.insert(
-                        param_sym,
-                        LocalSlot {
-                            ptr: slot_ptr,
-                            ty: basic_ty,
-                        },
-                    );
-                }
-                BindingTarget::Wildcard(_) => {}
-                BindingTarget::Tuple { .. } | BindingTarget::Object { .. } => {
-                    return Err(CodegenError::unsupported(
-                        "destructuring parameters are not supported in codegen MVP",
-                        param_ast.span,
-                    ));
-                }
-            }
-        }
+        spill_params_into_locals(
+            ctx,
+            fn_val,
+            &func.params.params,
+            &param_syms,
+            0,
+            func.name.as_str(),
+        )?;
 
         // Automatically run module initialization at `main` entry (guarded against re-execution).
         if func.name.as_str() == mangle::MAIN_FN {
@@ -331,45 +306,103 @@ fn emit_function<'ctx, 'a>(
         }
 
         emit_block(ctx, body)?;
-
-        // Seal an unterminated trailing block according to the semantic return type.
-        if !ctx.current_block_terminated() {
-            match ctx.types.lower_type(ret_ty, func.span)? {
-                LoweredType::Void => {
-                    ctx.builder.build_return(None).map_err(|err| {
-                        CodegenError::ir_generation(
-                            format!("failed to emit implicit `ret void`: {err}"),
-                            func.span,
-                        )
-                    })?;
-                }
-                LoweredType::Never => {
-                    ctx.builder.build_unreachable().map_err(|err| {
-                        CodegenError::ir_generation(
-                            format!("failed to emit `unreachable` in `never` function: {err}"),
-                            func.span,
-                        )
-                    })?;
-                }
-                LoweredType::Basic(_) => {
-                    return Err(CodegenError::ir_generation(
-                        format!(
-                            "non-void function `{}` may exit without returning a value",
-                            func.name.as_str()
-                        ),
-                        func.span,
-                    ));
-                }
-            }
-        }
-
-        Ok(())
+        seal_function_exit(ctx, ret_ty, func.span, func.name.as_str())
     })();
 
     ctx.locals.clear();
     ctx.clear_fn_control_flow();
     ctx.current_fn = None;
     res
+}
+
+/// Spills incoming SSA parameters starting at `llvm_param_offset` into entry-block `alloca` slots.
+pub(crate) fn spill_params_into_locals<'ctx>(
+    ctx: &mut CodegenCtx<'ctx, '_>,
+    fn_val: FunctionValue<'ctx>,
+    params: &[Parameter],
+    param_syms: &[SymbolId],
+    llvm_param_offset: u32,
+    callable_name: &str,
+) -> Result<(), CodegenError> {
+    for (idx, (param_ast, &param_sym)) in params.iter().zip(param_syms.iter()).enumerate() {
+        match &param_ast.target {
+            BindingTarget::Ident(ident) => {
+                let param_ty_id = ctx.resolve_symbol_type(param_sym, param_ast.span)?;
+                let basic_ty = ctx.types.lower_basic_type(param_ty_id, param_ast.span)?;
+                let slot_ptr = ctx.create_entry_block_alloca(basic_ty, ident.as_str())?;
+                let param_val = fn_val
+                    .get_nth_param(llvm_param_offset + idx as u32)
+                    .ok_or_else(|| {
+                        CodegenError::ir_generation(
+                            format!("missing LLVM parameter #{idx} on `{callable_name}`"),
+                            param_ast.span,
+                        )
+                    })?;
+                ctx.builder
+                    .build_store(slot_ptr, param_val)
+                    .map_err(|err| {
+                        CodegenError::ir_generation(
+                            format!("failed to spill parameter `{}`: {err}", ident.as_str()),
+                            param_ast.span,
+                        )
+                    })?;
+                ctx.locals.insert(
+                    param_sym,
+                    LocalSlot {
+                        ptr: slot_ptr,
+                        ty: basic_ty,
+                    },
+                );
+            }
+            BindingTarget::Wildcard(_) => {}
+            BindingTarget::Tuple { .. } | BindingTarget::Object { .. } => {
+                return Err(CodegenError::unsupported(
+                    "destructuring parameters are not supported in codegen MVP",
+                    param_ast.span,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Seals an unterminated trailing basic block according to the callable's semantic return type.
+pub(crate) fn seal_function_exit(
+    ctx: &mut CodegenCtx<'_, '_>,
+    ret_ty: TyId,
+    span: Span,
+    callable_name: &str,
+) -> Result<(), CodegenError> {
+    if ctx.current_block_terminated() {
+        return Ok(());
+    }
+    match ctx.types.lower_type(ret_ty, span)? {
+        LoweredType::Void => {
+            ctx.builder.build_return(None).map_err(|err| {
+                CodegenError::ir_generation(
+                    format!("failed to emit implicit `ret void` in `{callable_name}`: {err}"),
+                    span,
+                )
+            })?;
+        }
+        LoweredType::Never => {
+            ctx.builder.build_unreachable().map_err(|err| {
+                CodegenError::ir_generation(
+                    format!(
+                        "failed to emit `unreachable` in `never` callable `{callable_name}`: {err}"
+                    ),
+                    span,
+                )
+            })?;
+        }
+        LoweredType::Basic(_) => {
+            return Err(CodegenError::ir_generation(
+                format!("non-void callable `{callable_name}` may exit without returning a value"),
+                span,
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Emits all statements in `block`, stopping early if the active basic block terminates.
@@ -400,7 +433,7 @@ pub(crate) fn emit_stmt(ctx: &mut CodegenCtx<'_, '_>, stmt: &Stmt) -> Result<(),
                 decl.span,
             )),
             DeclKind::Struct(_) => Err(CodegenError::unsupported(
-                "`struct` code generation is not yet implemented (scheduled for Phase 4)",
+                "local `struct` declarations are not supported in codegen MVP",
                 decl.span,
             )),
             DeclKind::Class(_)

@@ -459,9 +459,8 @@ function sizes(): size_t {
     .expect("64-bit sizeof JIT execution should succeed");
 
     // 32-bit target verification via IR inspection (`rawptr`/`size_t` are 4 bytes).
-    let cg32 = CodeGenerator::with_options(
-        CodegenOptions::new().with_pointer_width(PointerWidth::Bits32),
-    );
+    let cg32 =
+        CodeGenerator::with_options(CodegenOptions::new().with_pointer_width(PointerWidth::Bits32));
     let out32 = cg32
         .compile_and_verify(&program, &sema_out.model)
         .expect("32-bit target IR generation should verify");
@@ -512,12 +511,12 @@ function test_misc(): int {
         .expect("scoping and zero-init JIT execution should succeed");
 }
 
-/// Verifies Phase 4 and non-MVP constructs emit `E6001` cleanly with a valid source span.
+/// Verifies non-MVP constructs emit `E6001` cleanly with a valid source span.
 #[test]
 fn test_phase4_and_non_mvp_constructs_emit_e6001() {
     let cases = [
         ("function f(): string { return \"hi\"; }\n", "string"),
-        ("struct S { x: int; }\n", "struct"),
+        ("struct S<T> { x: T; }\n", "generic struct"),
         ("class C { x: int = 1; }\n", "class"),
         (
             "function f(x: int): int { switch (x) { case 1: return 10; default: return 20; } }\n",
@@ -529,7 +528,7 @@ fn test_phase4_and_non_mvp_constructs_emit_e6001() {
     for (src, label) in cases {
         let (_sources, fid, program, sema_out) = analyze_source(src);
         let err = compile_to_ir(&program, &sema_out.model)
-            .expect_err(&format!("{label} should emit E6001 in Phase 3"));
+            .expect_err(&format!("{label} should emit E6001 in codegen MVP"));
         assert_eq!(err.code, CodegenErrorCode::UnsupportedFeature, "{label}");
         assert_eq!(err.file_id, Some(fid), "{label}");
         let span = err.span.expect("E6001 should carry a span");

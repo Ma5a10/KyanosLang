@@ -10,6 +10,7 @@ mod context;
 mod declare;
 mod emit_expr;
 mod emit_stmt;
+mod emit_struct;
 pub mod error;
 pub mod jit;
 pub mod mangle;

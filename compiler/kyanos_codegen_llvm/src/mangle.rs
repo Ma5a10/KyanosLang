@@ -57,3 +57,9 @@ pub fn mangle_struct_method(struct_name: &str, method_name: &str) -> String {
 pub fn mangle_struct_static_method(struct_name: &str, method_name: &str) -> String {
     format!("__ky_struct_{struct_name}__static__{method_name}")
 }
+
+/// Returns the LLVM global variable symbol name for a `struct` static field.
+#[inline]
+pub fn mangle_struct_static_field(struct_name: &str, field_name: &str) -> String {
+    format!("__ky_struct_{struct_name}__static__{field_name}")
+}

@@ -59,6 +59,7 @@ pub struct ModuleSema {
     node_types: Vec<Option<TyId>>,
     node_resolutions: HashMap<NodeId, Resolution>,
     span_symbols: HashMap<Span, SymbolId>,
+    param_prop_fields: HashMap<Span, SymbolId>,
     generic_instantiations: HashMap<NodeId, Vec<TyId>>,
     closure_captures: HashMap<NodeId, Vec<CaptureInfo>>,
 }
@@ -79,6 +80,7 @@ impl ModuleSema {
             node_types: Vec::new(),
             node_resolutions: HashMap::new(),
             span_symbols: HashMap::new(),
+            param_prop_fields: HashMap::new(),
             generic_instantiations: HashMap::new(),
             closure_captures: HashMap::new(),
         }
@@ -145,6 +147,23 @@ impl ModuleSema {
             return None;
         }
         self.span_symbols.get(&span).copied()
+    }
+
+    /// Associates a constructor parameter-property [`Span`] with its generated field [`SymbolId`].
+    #[inline]
+    pub fn set_param_prop_field(&mut self, span: Span, field_sym: SymbolId) {
+        if !span.is_dummy() {
+            self.param_prop_fields.insert(span, field_sym);
+        }
+    }
+
+    /// Returns the generated field [`SymbolId`] for a constructor parameter property at `span`.
+    #[inline]
+    pub fn param_prop_field(&self, span: Span) -> Option<SymbolId> {
+        if span.is_dummy() {
+            return None;
+        }
+        self.param_prop_fields.get(&span).copied()
     }
 
     /// Records concrete generic type arguments inferred or supplied for AST node `id`.
@@ -303,6 +322,13 @@ impl SemanticModel {
     #[inline]
     pub fn symbol_at_span(&self, module_id: ModuleId, span: Span) -> Option<SymbolId> {
         self.module(module_id).and_then(|m| m.span_symbol(span))
+    }
+
+    /// Queries the generated field [`SymbolId`] for a constructor parameter property at `span` within `module_id`.
+    #[inline]
+    pub fn param_prop_field_at_span(&self, module_id: ModuleId, span: Span) -> Option<SymbolId> {
+        self.module(module_id)
+            .and_then(|m| m.param_prop_field(span))
     }
 
     /// Marks `method_sym` as a mutating `struct` method.

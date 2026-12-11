@@ -11,7 +11,9 @@
 mod control_flow_test;
 mod expr_test;
 mod fn_test;
+mod mvp_e2e_test;
 mod smoke_test;
+mod struct_test;
 mod types_test;
 
 use kyanos_ast::Program;

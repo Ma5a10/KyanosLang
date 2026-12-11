@@ -14,12 +14,13 @@ use inkwell::values::{
 };
 use inkwell::{AddressSpace, FloatPredicate, IntPredicate};
 use kyanos_ast::{
-    Argument, AssignOp, BinaryOp, BindingTarget, Expr, ExprKind, LiteralKind, PostfixUnaryOp,
-    PrefixUnaryOp, SizeofTarget, Span, TypeArguments,
+    Argument, AssignOp, BinaryOp, BindingTarget, Expr, ExprKind, LiteralKind, Parameter,
+    PostfixUnaryOp, PrefixUnaryOp, SizeofTarget, Span, TypeArguments,
 };
 use kyanos_sema::{PrimitiveTy, Resolution, SymbolId, SymbolKind, Ty, TyId};
 
 use crate::context::{CodegenCtx, LocalSlot};
+use crate::emit_struct;
 use crate::error::CodegenError;
 
 /// Emits LLVM IR for `expr` in R-value position, returning `None` if `expr` diverges (`never`).
@@ -87,14 +88,19 @@ pub(crate) fn emit_rvalue<'ctx>(
             then_expr,
             else_expr,
         } => emit_ternary(ctx, expr, condition, then_expr, else_expr, true),
-        ExprKind::StructInstantiation(_) | ExprKind::New { .. } | ExprKind::Member { .. } => {
-            Err(CodegenError::unsupported(
-                "`struct` instantiation and member access are not yet implemented (scheduled for Phase 4)",
-                expr.span,
-            ))
-        }
-        ExprKind::This
-        | ExprKind::Super
+        ExprKind::StructInstantiation(si) => emit_struct::emit_struct_instantiation(ctx, expr, si),
+        ExprKind::New {
+            type_arguments,
+            args,
+            ..
+        } => emit_struct::emit_new_struct(ctx, expr, type_arguments.as_deref(), args.as_deref()),
+        ExprKind::Member {
+            target,
+            property,
+            is_optional,
+        } => emit_struct::emit_member_rvalue(ctx, expr, target, property, *is_optional),
+        ExprKind::This => emit_struct::emit_this_rvalue(ctx, expr.span),
+        ExprKind::Super
         | ExprKind::Array(_)
         | ExprKind::Object(_)
         | ExprKind::ArrowFunction(_)
@@ -213,10 +219,12 @@ pub(crate) fn emit_lvalue<'ctx>(
             let elem_llvm_ty = ctx.types.lower_basic_type(canon_elem, expr.span)?;
             Ok(Some((ptr_val, elem_llvm_ty, canon_elem)))
         }
-        ExprKind::Member { .. } => Err(CodegenError::unsupported(
-            "`struct` member lvalues are not yet implemented (scheduled for Phase 4)",
-            expr.span,
-        )),
+        ExprKind::This => emit_struct::emit_this_lvalue(ctx, expr.span),
+        ExprKind::Member {
+            target,
+            property,
+            is_optional,
+        } => emit_struct::emit_member_lvalue(ctx, expr, target, property, *is_optional),
         ExprKind::Index { .. } => Err(CodegenError::unsupported(
             "indexed lvalues are not supported in codegen MVP",
             expr.span,
@@ -366,6 +374,16 @@ fn emit_ident_load<'ctx>(
         }
     };
 
+    load_symbol_slot(ctx, sym_id, name, expr.span)
+}
+
+/// Loads the value of variable symbol `sym_id` from its local `alloca` or global slot.
+pub(crate) fn load_symbol_slot<'ctx>(
+    ctx: &CodegenCtx<'ctx, '_>,
+    sym_id: SymbolId,
+    name: &str,
+    span: Span,
+) -> Result<BasicValueEnum<'ctx>, CodegenError> {
     if let Some(slot) = ctx.locals.get(&sym_id).copied() {
         return ctx
             .builder
@@ -373,7 +391,7 @@ fn emit_ident_load<'ctx>(
             .map_err(|err| {
                 CodegenError::ir_generation(
                     format!("failed to load local variable `{name}`: {err}"),
-                    expr.span,
+                    span,
                 )
             });
     }
@@ -384,7 +402,7 @@ fn emit_ident_load<'ctx>(
             .map_err(|err| {
                 CodegenError::ir_generation(
                     format!("failed to load global variable `{name}`: {err}"),
-                    expr.span,
+                    span,
                 )
             });
     }
@@ -395,13 +413,13 @@ fn emit_ident_load<'ctx>(
     ) {
         return Err(CodegenError::unsupported(
             "first-class function values are not supported in codegen MVP",
-            expr.span,
+            span,
         ));
     }
 
     Err(CodegenError::semantic_inconsistency(
         format!("identifier `{name}` has no allocated storage slot"),
-        expr.span,
+        span,
     ))
 }
 
@@ -1420,8 +1438,8 @@ fn emit_shift_op<'ctx>(
 }
 
 /// Emits relational and equality comparisons (`<`, `<=`, `>`, `>=`, `==`, `!=`) returning `i1`.
-fn emit_cmp_op<'ctx>(
-    ctx: &CodegenCtx<'ctx, '_>,
+pub(crate) fn emit_cmp_op<'ctx>(
+    ctx: &mut CodegenCtx<'ctx, '_>,
     op: BinaryOp,
     operand_ty: TyId,
     lhs_val: BasicValueEnum<'ctx>,
@@ -1556,10 +1574,8 @@ fn emit_cmp_op<'ctx>(
                 SymbolKind::Struct { .. }
             ) =>
         {
-            Err(CodegenError::unsupported(
-                "`struct` comparison is not yet implemented (scheduled for Phase 4)",
-                span,
-            ))
+            let struct_sym = *symbol;
+            emit_struct::emit_struct_equality(ctx, op, struct_sym, lhs_val, rhs_val, span)
         }
         _ => Err(CodegenError::unsupported(
             format!("comparison `{op}` is not supported for this type in codegen MVP"),
@@ -1789,13 +1805,17 @@ fn emit_sizeof<'ctx>(
     Ok(ctx.pointer_int_type().const_int(size_bytes, false).into())
 }
 
-/// Emits a direct top-level function call with left-to-right argument evaluation and default filling.
+/// Emits a direct function or `struct` method call with left-to-right argument evaluation and default filling.
 ///
-/// Phase 2 restricts calls to non-generic, non-spread, direct identifier callees (`E6001` otherwise).
-/// When trailing arguments are omitted, default expressions are evaluated at the call site in
-/// parameter order using temporary entry-block `alloca` bindings so earlier parameters (e.g.
-/// `b = a * 2`) can be referenced safely without clobbering active recursive frames. Calls returning
-/// `never` terminate the current block with `unreachable` and yield `None`.
+/// Dispatches `ExprKind::Member` callees to `emit_struct::emit_method_call` for `struct`
+/// instance and static methods; all other calls must target a non-generic, non-spread,
+/// user-defined top-level `ExprKind::Ident` function (rejecting generics, spread arguments,
+/// indirect callees, and unsupported builtins with `E6001`, or missing semantic metadata with
+/// `E6002`). Evaluates supplied arguments left-to-right and fills omitted trailing parameters
+/// via `eval_call_args_with_defaults`, propagating `Ok(None)` if any argument diverges. Calls
+/// whose canonical return type is `never` seal the active block with `unreachable` and return
+/// `Ok(None)`; `void` calls likewise yield `Ok(None)`, while value-returning calls yield
+/// `Ok(Some(val))`.
 fn emit_call<'ctx>(
     ctx: &mut CodegenCtx<'ctx, '_>,
     expr: &Expr,
@@ -1803,6 +1823,24 @@ fn emit_call<'ctx>(
     type_arguments: Option<&TypeArguments>,
     args: &[Argument],
 ) -> Result<Option<BasicValueEnum<'ctx>>, CodegenError> {
+    if let ExprKind::Member {
+        target,
+        property,
+        is_optional,
+    } = &callee.kind
+    {
+        return emit_struct::emit_method_call(
+            ctx,
+            expr,
+            callee,
+            target,
+            property,
+            *is_optional,
+            type_arguments,
+            args,
+        );
+    }
+
     if type_arguments.is_some() {
         return Err(CodegenError::unsupported(
             "generic function calls are not supported in codegen MVP",
@@ -1820,7 +1858,7 @@ fn emit_call<'ctx>(
 
     let ExprKind::Ident(callee_ident) = &callee.kind else {
         return Err(CodegenError::unsupported(
-            "indirect or method calls are not supported in Phase 2",
+            "indirect calls are not supported in codegen MVP",
             callee.span,
         ));
     };
@@ -1841,7 +1879,7 @@ fn emit_call<'ctx>(
     let fn_val = ctx.functions.get(&fn_sym).copied().ok_or_else(|| {
         CodegenError::unsupported(
             format!(
-                "callee `{}` is not a user-defined top-level function supported in Phase 2",
+                "callee `{}` is not a user-defined top-level function supported in codegen MVP",
                 callee_ident.as_str()
             ),
             callee.span,
@@ -1866,124 +1904,17 @@ fn emit_call<'ctx>(
         }
     };
 
-    // Evaluate all explicitly supplied arguments left-to-right before binding any defaults.
-    let mut arg_vals: Vec<BasicValueEnum<'ctx>> = Vec::with_capacity(fn_decl.params.params.len());
-    for arg in args {
-        let Some(val) = emit_rvalue(ctx, &arg.expr)? else {
-            return Ok(None);
-        };
-        arg_vals.push(val);
-    }
-
-    if arg_vals.len() < fn_decl.params.params.len() {
-        if param_syms.len() != fn_decl.params.params.len() {
-            return Err(CodegenError::semantic_inconsistency(
-                format!(
-                    "parameter symbol count mismatch for `{}`",
-                    callee_ident.as_str()
-                ),
-                fn_decl.params.span,
-            ));
-        }
-
-        // Temporarily bind already-evaluated arguments to their parameter symbols so defaults
-        // like `b = a * 2` resolve cleanly without colliding with active recursive frames.
-        let saved_slots: Vec<(SymbolId, Option<LocalSlot<'ctx>>)> = param_syms
-            .iter()
-            .map(|&sym_id| (sym_id, ctx.locals.remove(&sym_id)))
-            .collect();
-
-        // Bind each provided argument into a temporary slot so subsequent default expressions
-        // can load earlier parameters via their `SymbolId`.
-        let fill_res = (|| -> Result<bool, CodegenError> {
-            for (idx, val) in arg_vals.iter().copied().enumerate() {
-                if let BindingTarget::Ident(ident) = &fn_decl.params.params[idx].target {
-                    let param_sym = param_syms[idx];
-                    let param_ty_id =
-                        ctx.resolve_symbol_type(param_sym, fn_decl.params.params[idx].span)?;
-                    let basic_ty = ctx
-                        .types
-                        .lower_basic_type(param_ty_id, fn_decl.params.params[idx].span)?;
-                    let tmp_ptr = ctx.create_entry_block_alloca(basic_ty, ident.as_str())?;
-                    ctx.builder.build_store(tmp_ptr, val).map_err(|err| {
-                        CodegenError::ir_generation(
-                            format!(
-                                "failed to bind argument `{}` for default eval: {err}",
-                                ident.as_str()
-                            ),
-                            expr.span,
-                        )
-                    })?;
-                    ctx.locals.insert(
-                        param_sym,
-                        LocalSlot {
-                            ptr: tmp_ptr,
-                            ty: basic_ty,
-                        },
-                    );
-                }
-            }
-
-            let provided_len = arg_vals.len();
-            for idx in provided_len..fn_decl.params.params.len() {
-                let param_ast = &fn_decl.params.params[idx];
-                let def_expr = param_ast.default.as_ref().ok_or_else(|| {
-                    CodegenError::semantic_inconsistency(
-                        format!(
-                            "missing default expression for omitted parameter #{} of `{}`",
-                            idx,
-                            callee_ident.as_str()
-                        ),
-                        expr.span,
-                    )
-                })?;
-                let Some(def_val) = emit_rvalue(ctx, def_expr)? else {
-                    return Ok(false);
-                };
-                arg_vals.push(def_val);
-
-                // Bind each evaluated default value too so later defaults can chain off it (e.g. `c = b + 1`).
-                if let BindingTarget::Ident(ident) = &param_ast.target {
-                    let param_sym = param_syms[idx];
-                    let param_ty_id = ctx.resolve_symbol_type(param_sym, param_ast.span)?;
-                    let basic_ty = ctx.types.lower_basic_type(param_ty_id, param_ast.span)?;
-                    let tmp_ptr = ctx.create_entry_block_alloca(basic_ty, ident.as_str())?;
-                    ctx.builder.build_store(tmp_ptr, def_val).map_err(|err| {
-                        CodegenError::ir_generation(
-                            format!(
-                                "failed to bind default parameter `{}`: {err}",
-                                ident.as_str()
-                            ),
-                            param_ast.span,
-                        )
-                    })?;
-                    ctx.locals.insert(
-                        param_sym,
-                        LocalSlot {
-                            ptr: tmp_ptr,
-                            ty: basic_ty,
-                        },
-                    );
-                }
-            }
-            Ok(true)
-        })();
-
-        // Always restore outer `ctx.locals` bindings before propagating any error from `fill_res`.
-        for (sym_id, prev_slot) in saved_slots {
-            match prev_slot {
-                Some(slot) => {
-                    ctx.locals.insert(sym_id, slot);
-                }
-                None => {
-                    ctx.locals.remove(&sym_id);
-                }
-            }
-        }
-        if !fill_res? {
-            return Ok(None);
-        }
-    }
+    let Some(arg_vals) = eval_call_args_with_defaults(
+        ctx,
+        callee_ident.as_str(),
+        &fn_decl.params.params,
+        &param_syms,
+        args,
+        expr.span,
+    )?
+    else {
+        return Ok(None);
+    };
 
     let meta_args: Vec<BasicMetadataValueEnum<'ctx>> =
         arg_vals.into_iter().map(Into::into).collect();
@@ -2010,4 +1941,122 @@ fn emit_call<'ctx>(
     }
 
     Ok(call_site.try_as_basic_value().basic())
+}
+
+/// Evaluates explicit call arguments left-to-right and fills omitted trailing default expressions.
+///
+/// Temporarily binds provided and default parameter values into entry-block `alloca` slots keyed
+/// by `SymbolId` so chained default expressions (e.g. `b = a * 2`) resolve cleanly without
+/// clobbering active recursive frames, returning `None` if any argument or default diverges.
+pub(crate) fn eval_call_args_with_defaults<'ctx>(
+    ctx: &mut CodegenCtx<'ctx, '_>,
+    callee_name: &str,
+    params: &[Parameter],
+    param_syms: &[SymbolId],
+    args: &[Argument],
+    call_span: Span,
+) -> Result<Option<Vec<BasicValueEnum<'ctx>>>, CodegenError> {
+    let mut arg_vals: Vec<BasicValueEnum<'ctx>> = Vec::with_capacity(params.len());
+    for arg in args {
+        let Some(val) = emit_rvalue(ctx, &arg.expr)? else {
+            return Ok(None);
+        };
+        arg_vals.push(val);
+    }
+
+    if arg_vals.len() < params.len() {
+        if param_syms.len() != params.len() {
+            return Err(CodegenError::semantic_inconsistency(
+                format!("parameter symbol count mismatch for `{callee_name}`"),
+                call_span,
+            ));
+        }
+
+        let saved_slots: Vec<(SymbolId, Option<LocalSlot<'ctx>>)> = param_syms
+            .iter()
+            .map(|&sym_id| (sym_id, ctx.locals.remove(&sym_id)))
+            .collect();
+
+        let fill_res = (|| -> Result<bool, CodegenError> {
+            for (idx, val) in arg_vals.iter().copied().enumerate() {
+                if let BindingTarget::Ident(ident) = &params[idx].target {
+                    let param_sym = param_syms[idx];
+                    let param_ty_id = ctx.resolve_symbol_type(param_sym, params[idx].span)?;
+                    let basic_ty = ctx.types.lower_basic_type(param_ty_id, params[idx].span)?;
+                    let tmp_ptr = ctx.create_entry_block_alloca(basic_ty, ident.as_str())?;
+                    ctx.builder.build_store(tmp_ptr, val).map_err(|err| {
+                        CodegenError::ir_generation(
+                            format!(
+                                "failed to bind argument `{}` for default eval: {err}",
+                                ident.as_str()
+                            ),
+                            call_span,
+                        )
+                    })?;
+                    ctx.locals.insert(
+                        param_sym,
+                        LocalSlot {
+                            ptr: tmp_ptr,
+                            ty: basic_ty,
+                        },
+                    );
+                }
+            }
+
+            let provided_len = arg_vals.len();
+            for idx in provided_len..params.len() {
+                let param_ast = &params[idx];
+                let def_expr = param_ast.default.as_ref().ok_or_else(|| {
+                    CodegenError::semantic_inconsistency(
+                        format!("missing default expression for omitted parameter #{idx} of `{callee_name}`"),
+                        call_span,
+                    )
+                })?;
+                let Some(def_val) = emit_rvalue(ctx, def_expr)? else {
+                    return Ok(false);
+                };
+                arg_vals.push(def_val);
+
+                if let BindingTarget::Ident(ident) = &param_ast.target {
+                    let param_sym = param_syms[idx];
+                    let param_ty_id = ctx.resolve_symbol_type(param_sym, param_ast.span)?;
+                    let basic_ty = ctx.types.lower_basic_type(param_ty_id, param_ast.span)?;
+                    let tmp_ptr = ctx.create_entry_block_alloca(basic_ty, ident.as_str())?;
+                    ctx.builder.build_store(tmp_ptr, def_val).map_err(|err| {
+                        CodegenError::ir_generation(
+                            format!(
+                                "failed to bind default parameter `{}`: {err}",
+                                ident.as_str()
+                            ),
+                            param_ast.span,
+                        )
+                    })?;
+                    ctx.locals.insert(
+                        param_sym,
+                        LocalSlot {
+                            ptr: tmp_ptr,
+                            ty: basic_ty,
+                        },
+                    );
+                }
+            }
+            Ok(true)
+        })();
+
+        for (sym_id, prev_slot) in saved_slots {
+            match prev_slot {
+                Some(slot) => {
+                    ctx.locals.insert(sym_id, slot);
+                }
+                None => {
+                    ctx.locals.remove(&sym_id);
+                }
+            }
+        }
+        if !fill_res? {
+            return Ok(None);
+        }
+    }
+
+    Ok(Some(arg_vals))
 }

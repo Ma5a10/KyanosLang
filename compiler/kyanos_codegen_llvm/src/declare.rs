@@ -8,7 +8,8 @@
 
 use inkwell::module::Linkage;
 use kyanos_ast::{
-    BindingTarget, Decl, DeclKind, FunctionDecl, SourceElement, StmtKind, VariableStmt,
+    Attribute, AttributeInput, BindingTarget, Decl, DeclKind, ExprKind, FunctionDecl, Parameter,
+    SourceElement, StmtKind, StructDecl, StructMember, VariableStmt,
 };
 use kyanos_sema::{Resolution, Ty};
 
@@ -16,9 +17,11 @@ use crate::context::{CodegenCtx, GlobalSlot};
 use crate::error::CodegenError;
 use crate::mangle;
 
-/// Declares module init symbols, top-level functions, and global variables in the LLVM module.
+/// Declares module init symbols, structs, top-level functions, and global variables in the LLVM module.
 pub(crate) fn declare_module<'ctx, 'a>(ctx: &mut CodegenCtx<'ctx, 'a>) -> Result<(), CodegenError> {
     declare_module_init_symbols(ctx);
+    // Stage 1a: lower all `struct` layouts and member signatures before functions/globals reference them.
+    declare_all_structs(ctx)?;
 
     for element in &ctx.program.elements {
         match element {
@@ -77,6 +80,194 @@ pub(crate) fn declare_module<'ctx, 'a>(ctx: &mut CodegenCtx<'ctx, 'a>) -> Result
     Ok(())
 }
 
+/// Stage 1a: discovers and declares all top-level `struct` layouts, static fields, constructors, and methods.
+fn declare_all_structs<'ctx, 'a>(ctx: &mut CodegenCtx<'ctx, 'a>) -> Result<(), CodegenError> {
+    for element in &ctx.program.elements {
+        let decl = match element {
+            SourceElement::Decl(decl) => decl,
+            SourceElement::Stmt(stmt) => match &stmt.kind {
+                StmtKind::Decl(decl) => decl,
+                _ => continue,
+            },
+            SourceElement::Import(_) | SourceElement::Export(_) => continue,
+        };
+        if let DeclKind::Struct(st) = &decl.kind {
+            declare_struct(ctx, decl, st)?;
+        }
+    }
+    Ok(())
+}
+
+/// Validates and lowers a single `struct` declaration, its static fields, constructor, and methods.
+fn declare_struct<'ctx, 'a>(
+    ctx: &mut CodegenCtx<'ctx, 'a>,
+    decl: &'a Decl,
+    st: &'a StructDecl,
+) -> Result<(), CodegenError> {
+    if st.type_parameters.is_some() {
+        return Err(CodegenError::unsupported(
+            "generic `struct` declarations are not supported in codegen MVP",
+            decl.span,
+        ));
+    }
+    if !st.implements.is_empty() {
+        return Err(CodegenError::unsupported(
+            "`struct ... implements ...` is not supported in codegen MVP",
+            decl.span,
+        ));
+    }
+    validate_struct_attributes(&st.attributes)?;
+
+    let struct_sym = match ctx.entry_module().resolution(decl.id) {
+        Some(Resolution::Symbol(sym_id)) => sym_id,
+        _ => ctx.resolve_span_symbol(st.name.span, "struct declaration")?,
+    };
+    ctx.types.ensure_struct_layout(struct_sym, decl.span)?;
+    ctx.struct_decls.insert(struct_sym, st);
+
+    let struct_name = st.name.as_str();
+    for member in &st.members {
+        match member {
+            StructMember::Field(field) => {
+                if field.is_static {
+                    let field_sym =
+                        ctx.resolve_span_symbol(field.name.span, "struct static field")?;
+                    let ty_id = ctx.resolve_symbol_type(field_sym, field.span)?;
+                    let basic_ty = ctx.types.lower_basic_type(ty_id, field.span)?;
+                    let mangled =
+                        mangle::mangle_struct_static_field(struct_name, field.name.as_str());
+                    let global = ctx.module.add_global(basic_ty, None, &mangled);
+                    global.set_initializer(&basic_ty.const_zero());
+                    global.set_constant(false);
+                    ctx.globals.insert(
+                        field_sym,
+                        GlobalSlot {
+                            global,
+                            ty: basic_ty,
+                        },
+                    );
+                } else if let Some(init) = &field.init {
+                    let field_sym = ctx.resolve_span_symbol(field.name.span, "struct field")?;
+                    ctx.struct_field_defaults.insert(field_sym, init);
+                }
+            }
+            StructMember::Constructor(ctor) => {
+                if ctor.params.rest.is_some() {
+                    return Err(CodegenError::unsupported(
+                        "rest parameters in `struct` constructors are not supported in codegen MVP",
+                        ctor.params.span,
+                    ));
+                }
+                validate_param_targets(&ctor.params.params)?;
+                let ctor_sym = ctx.resolve_span_symbol(ctor.span, "struct constructor")?;
+                let fn_ty_id = ctx.resolve_symbol_type(ctor_sym, ctor.span)?;
+                let fn_ty = match ctx.model.types.get(fn_ty_id).clone() {
+                    Ty::Function(f) => f,
+                    _ => {
+                        return Err(CodegenError::semantic_inconsistency(
+                            format!(
+                                "expected function signature type for `{struct_name}` constructor"
+                            ),
+                            ctor.span,
+                        ));
+                    }
+                };
+                let llvm_fn_ty = ctx.types.lower_method_type(&fn_ty, true, ctor.span)?;
+                let mangled = mangle::mangle_struct_ctor(struct_name);
+                let fn_val = ctx.module.add_function(&mangled, llvm_fn_ty, None);
+                ctx.functions.insert(ctor_sym, fn_val);
+                ctx.struct_ctors.insert(ctor_sym, (struct_sym, ctor));
+            }
+            StructMember::Method(method) => {
+                if method.is_async {
+                    return Err(CodegenError::unsupported(
+                        "`async` methods are not supported in codegen MVP",
+                        method.span,
+                    ));
+                }
+                if method.type_parameters.is_some() {
+                    return Err(CodegenError::unsupported(
+                        "generic `struct` methods are not supported in codegen MVP",
+                        method.span,
+                    ));
+                }
+                if method.params.rest.is_some() {
+                    return Err(CodegenError::unsupported(
+                        "rest parameters in `struct` methods are not supported in codegen MVP",
+                        method.params.span,
+                    ));
+                }
+                validate_param_targets(&method.params.params)?;
+
+                let method_sym = ctx.resolve_span_symbol(method.name.span, "struct method")?;
+                let fn_ty_id = ctx.resolve_symbol_type(method_sym, method.span)?;
+                let fn_ty = match ctx.model.types.get(fn_ty_id).clone() {
+                    Ty::Function(f) => f,
+                    _ => {
+                        return Err(CodegenError::semantic_inconsistency(
+                            format!(
+                                "expected function signature type for `{}.{}`",
+                                struct_name,
+                                method.name.as_str()
+                            ),
+                            method.span,
+                        ));
+                    }
+                };
+                let has_this = !method.is_static;
+                let llvm_fn_ty = ctx.types.lower_method_type(&fn_ty, has_this, method.span)?;
+                let mangled = if method.is_static {
+                    mangle::mangle_struct_static_method(struct_name, method.name.as_str())
+                } else {
+                    mangle::mangle_struct_method(struct_name, method.name.as_str())
+                };
+                let fn_val = ctx.module.add_function(&mangled, llvm_fn_ty, None);
+                ctx.functions.insert(method_sym, fn_val);
+                ctx.struct_methods.insert(method_sym, (struct_sym, method));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Validates `struct` attributes, allowing `#[repr(C)]` while rejecting `packed`/`align`/`union`.
+fn validate_struct_attributes(attrs: &[Attribute]) -> Result<(), CodegenError> {
+    for attr in attrs {
+        if attr.name.as_str() == "repr" {
+            let is_repr_c = match &attr.input {
+                AttributeInput::Args(args) if args.len() == 1 && args[0].name.is_none() => {
+                    matches!(&args[0].value.kind, ExprKind::Ident(id) if id.as_str() == "C")
+                }
+                _ => false,
+            };
+            if !is_repr_c {
+                return Err(CodegenError::unsupported(
+                    "`#[repr(...)]` modifiers other than `#[repr(C)]` are not supported in codegen MVP",
+                    attr.span,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates that all parameters use simple identifier or wildcard bindings in the MVP.
+fn validate_param_targets(params: &[Parameter]) -> Result<(), CodegenError> {
+    for param in params {
+        match &param.target {
+            BindingTarget::Ident(_) | BindingTarget::Wildcard(_) => {}
+            BindingTarget::Tuple { .. } | BindingTarget::Object { .. } => {
+                return Err(CodegenError::unsupported(
+                    "destructuring parameters are not supported in codegen MVP",
+                    param.span,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Declares the idempotency guard global and synthesized `__kyanos_module_init` function.
 fn declare_module_init_symbols(ctx: &mut CodegenCtx<'_, '_>) {
     let bool_ty = ctx.context.bool_type();
@@ -104,10 +295,7 @@ fn declare_top_level_decl<'ctx, 'a>(
         DeclKind::TypeAlias(_) => Ok(()),
         DeclKind::Function(func) => declare_function(ctx, decl, func),
         DeclKind::Variable(vs) => declare_global_vars(ctx, vs),
-        DeclKind::Struct(_) => Err(CodegenError::unsupported(
-            "`struct` code generation is not yet implemented (scheduled for Phase 4)",
-            decl.span,
-        )),
+        DeclKind::Struct(_) => Ok(()),
         DeclKind::Class(_) => Err(CodegenError::unsupported(
             "`class` declarations are not supported in codegen MVP",
             decl.span,
@@ -165,17 +353,7 @@ fn declare_function<'ctx, 'a>(
             func.span,
         ));
     }
-    for param in &func.params.params {
-        match &param.target {
-            BindingTarget::Ident(_) | BindingTarget::Wildcard(_) => {}
-            BindingTarget::Tuple { .. } | BindingTarget::Object { .. } => {
-                return Err(CodegenError::unsupported(
-                    "destructuring parameters are not supported in codegen MVP",
-                    param.span,
-                ));
-            }
-        }
-    }
+    validate_param_targets(&func.params.params)?;
 
     let fn_sym = match ctx.entry_module().resolution(decl.id) {
         Some(Resolution::Symbol(sym_id)) => sym_id,

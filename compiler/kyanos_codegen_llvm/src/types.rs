@@ -17,6 +17,7 @@ use kyanos_sema::{
 };
 
 use crate::error::CodegenError;
+use crate::mangle;
 
 /// Classification of a lowered Kyanos type without exposing `inkwell` types in public APIs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -51,12 +52,12 @@ pub(crate) enum LoweredType<'ctx> {
 
 /// Deterministic field layout and LLVM struct type metadata for a value-type `struct`.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub(crate) struct StructLayout<'ctx> {
     pub llvm_ty: StructType<'ctx>,
     pub field_indices: HashMap<SymbolId, u32>,
     pub field_order: Vec<SymbolId>,
     pub field_types: Vec<TyId>,
+    pub field_llvm_tys: Vec<BasicTypeEnum<'ctx>>,
 }
 
 /// Cached converter mapping Kyanos [`TyId`] values to LLVM IR types.
@@ -66,6 +67,7 @@ pub(crate) struct TypeMapper<'ctx, 'a> {
     pointer_width: PointerWidth,
     cache: HashMap<TyId, LoweredType<'ctx>>,
     struct_layouts: HashMap<SymbolId, StructLayout<'ctx>>,
+    visiting_structs: HashSet<SymbolId>,
 }
 
 impl<'ctx, 'a> TypeMapper<'ctx, 'a> {
@@ -81,20 +83,120 @@ impl<'ctx, 'a> TypeMapper<'ctx, 'a> {
             pointer_width,
             cache: HashMap::new(),
             struct_layouts: HashMap::new(),
+            visiting_structs: HashSet::new(),
         }
     }
 
-    /// Registers a lowered [`StructLayout`] for nominal struct symbol `sym`.
-    #[allow(dead_code)]
-    pub(crate) fn register_struct_layout(&mut self, sym: SymbolId, layout: StructLayout<'ctx>) {
-        self.cache.clear();
-        self.struct_layouts.insert(sym, layout);
-    }
+    /// Ensures a deterministic non-packed [`StructLayout`] is lowered and cached for `symbol`.
+    ///
+    /// Returns the cached layout if already constructed; otherwise validates that `symbol` refers
+    /// to a non-generic `SymbolKind::Struct` (rejecting generics with `E6001` and invalid symbols
+    /// or unresolved fields with `E6002`). Tracks active symbols in `visiting_structs` to detect
+    /// cyclic value recursion (`E6002`) while always cleaning up on error, lowers fields in
+    /// semantic declaration order (`fields`) so forward-referenced nested structs resolve cleanly
+    /// (pointer/reference fields lower to opaque `ptr` without recursing), and emits a named,
+    /// non-packed C-ABI LLVM `StructType` (yielding `{}` for empty structs).
+    pub(crate) fn ensure_struct_layout(
+        &mut self,
+        symbol: SymbolId,
+        span: Span,
+    ) -> Result<StructLayout<'ctx>, CodegenError> {
+        if let Some(existing) = self.struct_layouts.get(&symbol) {
+            return Ok(existing.clone());
+        }
+        if symbol.is_dummy() || symbol.as_usize() >= self.model.symbols.symbol_count() {
+            return Err(CodegenError::semantic_inconsistency(
+                format!(
+                    "invalid or dummy `SymbolId` ({}) in struct layout",
+                    symbol.as_u32()
+                ),
+                span,
+            ));
+        }
 
-    /// Returns the registered [`StructLayout`] for `sym`, if present.
-    #[allow(dead_code)]
-    pub(crate) fn struct_layout(&self, sym: SymbolId) -> Option<&StructLayout<'ctx>> {
-        self.struct_layouts.get(&sym)
+        let sym = self.model.symbols.get(symbol);
+        let sym_name = sym.name.clone();
+        let (type_params_empty, fields) = match &sym.kind {
+            SymbolKind::Struct {
+                type_params,
+                fields,
+                ..
+            } => (type_params.is_empty(), fields.clone()),
+            _ => {
+                return Err(CodegenError::semantic_inconsistency(
+                    format!("symbol `{sym_name}` is not a `struct`"),
+                    span,
+                ));
+            }
+        };
+
+        if !type_params_empty {
+            return Err(CodegenError::unsupported(
+                format!("generic `struct {sym_name}` is not supported in codegen MVP"),
+                span,
+            ));
+        }
+        if !self.visiting_structs.insert(symbol) {
+            return Err(CodegenError::semantic_inconsistency(
+                format!("cyclic value `struct {sym_name}` reached code generation"),
+                span,
+            ));
+        }
+
+        let build_res = (|| -> Result<StructLayout<'ctx>, CodegenError> {
+            let llvm_ty = self
+                .context
+                .opaque_struct_type(&mangle::mangle_struct_type(&sym_name));
+
+            let mut field_indices = HashMap::with_capacity(fields.len());
+            let mut field_order = Vec::with_capacity(fields.len());
+            let mut field_types = Vec::with_capacity(fields.len());
+            let mut field_llvm_tys = Vec::with_capacity(fields.len());
+
+            for (idx, &field_sym) in fields.iter().enumerate() {
+                if field_sym.is_dummy() || field_sym.as_usize() >= self.model.symbols.symbol_count()
+                {
+                    return Err(CodegenError::semantic_inconsistency(
+                        format!(
+                            "invalid field symbol ({}) in `struct {sym_name}`",
+                            field_sym.as_u32()
+                        ),
+                        span,
+                    ));
+                }
+                let f_sym = self.model.symbols.get(field_sym);
+                let field_ty = f_sym.ty.ok_or_else(|| {
+                    CodegenError::semantic_inconsistency(
+                        format!(
+                            "field `{}.{}` has no resolved semantic type",
+                            sym_name, f_sym.name
+                        ),
+                        span,
+                    )
+                })?;
+                let field_llvm_ty = self.lower_basic_type(field_ty, span)?;
+                field_indices.insert(field_sym, idx as u32);
+                field_order.push(field_sym);
+                field_types.push(field_ty);
+                field_llvm_tys.push(field_llvm_ty);
+            }
+
+            // Use non-packed layout matching C-ABI struct alignment rules.
+            llvm_ty.set_body(&field_llvm_tys, false);
+
+            Ok(StructLayout {
+                llvm_ty,
+                field_indices,
+                field_order,
+                field_types,
+                field_llvm_tys,
+            })
+        })();
+
+        self.visiting_structs.remove(&symbol);
+        let layout = build_res?;
+        self.struct_layouts.insert(symbol, layout.clone());
+        Ok(layout)
     }
 
     /// Lowers `ty_id` to an internal [`LoweredType`], rejecting unsupported or unresolved types.
@@ -132,6 +234,26 @@ impl<'ctx, 'a> TypeMapper<'ctx, 'a> {
         fn_ty: &FunctionTy,
         span: Span,
     ) -> Result<FunctionType<'ctx>, CodegenError> {
+        self.lower_fn_signature(fn_ty, false, span)
+    }
+
+    /// Lowers a semantic [`FunctionTy`] method or constructor signature, prepending `ptr %this` when `has_this`.
+    pub(crate) fn lower_method_type(
+        &mut self,
+        fn_ty: &FunctionTy,
+        has_this: bool,
+        span: Span,
+    ) -> Result<FunctionType<'ctx>, CodegenError> {
+        self.lower_fn_signature(fn_ty, has_this, span)
+    }
+
+    /// Shared helper lowering a [`FunctionTy`] into an LLVM [`FunctionType`], optionally prepending `ptr %this`.
+    fn lower_fn_signature(
+        &mut self,
+        fn_ty: &FunctionTy,
+        has_this: bool,
+        span: Span,
+    ) -> Result<FunctionType<'ctx>, CodegenError> {
         if fn_ty.type_param_count > 0 {
             return Err(CodegenError::unsupported(
                 "generic functions are not supported in codegen MVP",
@@ -146,7 +268,10 @@ impl<'ctx, 'a> TypeMapper<'ctx, 'a> {
         }
 
         let mut param_tys: Vec<BasicMetadataTypeEnum<'ctx>> =
-            Vec::with_capacity(fn_ty.params.len());
+            Vec::with_capacity(fn_ty.params.len() + usize::from(has_this));
+        if has_this {
+            param_tys.push(self.context.ptr_type(AddressSpace::default()).into());
+        }
         for param in &fn_ty.params {
             if param.is_rest {
                 return Err(CodegenError::unsupported(
@@ -353,16 +478,8 @@ impl<'ctx, 'a> TypeMapper<'ctx, 'a> {
         let sym_name = sym.name.as_str();
         match &sym.kind {
             SymbolKind::Struct { .. } => {
-                if let Some(layout) = self.struct_layouts.get(&symbol) {
-                    Ok(LoweredType::Basic(layout.llvm_ty.into()))
-                } else {
-                    Err(CodegenError::unsupported(
-                        format!(
-                            "`struct {sym_name}` lowering is not yet available (scheduled for Phase 4)"
-                        ),
-                        span,
-                    ))
-                }
+                let layout = self.ensure_struct_layout(symbol, span)?;
+                Ok(LoweredType::Basic(layout.llvm_ty.into()))
             }
             SymbolKind::TypeAlias {
                 target: Some(target_ty),

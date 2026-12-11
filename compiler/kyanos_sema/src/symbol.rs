@@ -210,6 +210,7 @@ pub enum SymbolKind {
     Struct {
         type_params: Vec<SymbolId>,
         member_scope: ScopeId,
+        fields: Vec<SymbolId>,
         implements: Vec<TyId>,
         constructor: Option<SymbolId>,
     },

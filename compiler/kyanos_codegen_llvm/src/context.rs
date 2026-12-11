@@ -16,7 +16,9 @@ use inkwell::targets::{CodeModel, RelocMode, Target, TargetData, TargetMachine};
 use inkwell::types::{BasicTypeEnum, IntType};
 use inkwell::values::{FunctionValue, GlobalValue, PointerValue};
 use inkwell::OptimizationLevel;
-use kyanos_ast::{FunctionDecl, NodeId, Program, Span};
+use kyanos_ast::{
+    ConstructorDecl, Expr, FunctionDecl, MethodDecl, NodeId, Program, Span, StructDecl,
+};
 use kyanos_diag::FileId;
 use kyanos_sema::{
     ModuleId, ModuleSema, PointerWidth, Resolution, SemanticModel, SymbolId, SymbolKind, Ty, TyId,
@@ -68,6 +70,7 @@ pub(crate) struct CurrentFnState<'ctx> {
     pub fn_value: FunctionValue<'ctx>,
     pub ret_ty: TyId,
     pub entry_bb: BasicBlock<'ctx>,
+    pub this_slot: Option<(PointerValue<'ctx>, BasicTypeEnum<'ctx>, TyId)>,
 }
 
 /// Mutable state shared across LLVM IR declaration and emission passes.
@@ -85,6 +88,10 @@ pub(crate) struct CodegenCtx<'ctx, 'a> {
     pub types: TypeMapper<'ctx, 'a>,
     pub functions: HashMap<SymbolId, FunctionValue<'ctx>>,
     pub fn_decls: HashMap<SymbolId, &'a FunctionDecl>,
+    pub struct_decls: HashMap<SymbolId, &'a StructDecl>,
+    pub struct_field_defaults: HashMap<SymbolId, &'a Expr>,
+    pub struct_ctors: HashMap<SymbolId, (SymbolId, &'a ConstructorDecl)>,
+    pub struct_methods: HashMap<SymbolId, (SymbolId, &'a MethodDecl)>,
     pub globals: HashMap<SymbolId, GlobalSlot<'ctx>>,
     pub locals: HashMap<SymbolId, LocalSlot<'ctx>>,
     pub pow_helpers: HashMap<(u32, bool), FunctionValue<'ctx>>,
@@ -127,6 +134,10 @@ impl<'ctx, 'a> CodegenCtx<'ctx, 'a> {
             types,
             functions: HashMap::new(),
             fn_decls: HashMap::new(),
+            struct_decls: HashMap::new(),
+            struct_field_defaults: HashMap::new(),
+            struct_ctors: HashMap::new(),
+            struct_methods: HashMap::new(),
             globals: HashMap::new(),
             locals: HashMap::new(),
             pow_helpers: HashMap::new(),

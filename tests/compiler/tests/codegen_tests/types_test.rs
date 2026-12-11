@@ -9,8 +9,8 @@
 use kyanos_ast::{NodeId, Span};
 use kyanos_codegen_llvm::mangle::{
     mangle_function, mangle_global, mangle_struct_ctor, mangle_struct_method,
-    mangle_struct_static_method, mangle_struct_type, MAIN_FN, MODULE_INIT_DONE_GLOBAL,
-    MODULE_INIT_FN,
+    mangle_struct_static_field, mangle_struct_static_method, mangle_struct_type, MAIN_FN,
+    MODULE_INIT_DONE_GLOBAL, MODULE_INIT_FN,
 };
 use kyanos_codegen_llvm::{
     compile_and_verify, compile_to_ir, CodeGenerator, CodegenErrorCode, CodegenOptions,
@@ -307,13 +307,13 @@ fn test_unsupported_top_level_constructs_emit_e6001_diagnostic() {
         ("class Foo { x: int = 1; }\n", "class"),
         ("interface Drawable { draw(): void; }\n", "interface"),
         ("enum Color { Red, Blue }\n", "enum"),
-        ("struct Point { x: int; }\n", "struct"),
+        ("struct Box<T> { val: T; }\n", "generic struct"),
     ];
 
     for (src, label) in cases {
         let (sources, fid, program, sema_out) = analyze_source(src);
         let err = compile_to_ir(&program, &sema_out.model)
-            .expect_err(&format!("{label} should emit E6001 in Phase 2"));
+            .expect_err(&format!("{label} should emit E6001 in codegen MVP"));
         assert_eq!(err.code, CodegenErrorCode::UnsupportedFeature);
         assert_eq!(err.file_id, Some(fid));
         let span = err.span.expect("E6001 should carry a source span");
@@ -365,4 +365,32 @@ fn test_symbol_mangling_conventions() {
         mangle_struct_static_method("Point", "zero"),
         "__ky_struct_Point__static__zero"
     );
+    assert_eq!(
+        mangle_struct_static_field("Config", "count"),
+        "__ky_struct_Config__static__count"
+    );
+}
+
+/// Verifies that `CodeGenerator::describe_type` lowers a concrete `struct` type to `%__ky_struct_...`.
+#[test]
+fn test_describe_concrete_struct_type() {
+    let src = r#"
+struct Vec2 {
+    x: double;
+    y: double;
+}
+"#;
+    let (_sources, _fid, _program, sema_out) = analyze_source(src);
+    let entry = sema_out.model.entry_module().unwrap();
+    let vec_sym = sema_out
+        .model
+        .symbols
+        .lookup(entry.root_scope, "Vec2")
+        .unwrap();
+    let vec_ty = sema_out.model.symbols.get(vec_sym).ty.unwrap();
+    let desc = CodeGenerator::new()
+        .describe_type(vec_ty, &sema_out.model)
+        .expect("concrete struct type lowering should succeed");
+    assert_eq!(desc.kind, LoweredTypeKind::Basic);
+    assert_eq!(desc.llvm_ir, "%__ky_struct_Vec2 = type { double, double }");
 }

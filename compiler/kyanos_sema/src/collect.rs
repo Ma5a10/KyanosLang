@@ -299,6 +299,7 @@ impl<'a> Collector<'a> {
             SymbolKind::Struct {
                 type_params: Vec::new(),
                 member_scope: dummy_member_scope,
+                fields: Vec::new(),
                 implements: Vec::new(),
                 constructor: None,
             },
@@ -330,6 +331,7 @@ impl<'a> Collector<'a> {
         }
 
         let owner_name = st.name.as_str();
+        let mut ordered_fields = Vec::new();
         for member in &st.members {
             match member {
                 StructMember::Field(field) => {
@@ -352,6 +354,9 @@ impl<'a> Collector<'a> {
                         self.declare_member(dummy_member_scope, owner_name, f_sym, field.name.span)
                     {
                         self.collected.member_symbols.insert(field.span, f_id);
+                        if !field.is_static {
+                            ordered_fields.push(f_id);
+                        }
                     }
                 }
                 StructMember::Constructor(ctor) => {
@@ -363,6 +368,11 @@ impl<'a> Collector<'a> {
                         ctor,
                         true,
                     );
+                    for param in &ctor.params.params {
+                        if let Some(&field_id) = self.collected.param_prop_fields.get(&param.span) {
+                            ordered_fields.push(field_id);
+                        }
+                    }
                 }
                 StructMember::Method(method) => {
                     self.collect_struct_method(
@@ -374,6 +384,9 @@ impl<'a> Collector<'a> {
                     );
                 }
             }
+        }
+        if let SymbolKind::Struct { fields, .. } = &mut self.symbols.get_mut(struct_id).kind {
+            *fields = ordered_fields;
         }
     }
 
@@ -1181,6 +1194,7 @@ impl<'a> Collector<'a> {
                             .param_prop_fields
                             .insert(param.span, field_id);
                         self.collected.member_symbols.insert(param.span, field_id);
+                        self.module.set_param_prop_field(param.span, field_id);
                     }
                 } else {
                     self.diagnostics.push(diagnostic::invalid_declaration(
