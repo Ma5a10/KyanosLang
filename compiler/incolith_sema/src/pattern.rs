@@ -28,8 +28,42 @@ use crate::types::{AnonFieldTy, PrimitiveTy, Ty, TyId, TypeInterner};
 /// Maximum recursion depth for Maranget pattern-matrix usefulness analysis.
 const MAX_MARANGET_DEPTH: usize = 64;
 
+/// Maximum recursive visits shared across Maranget usefulness and witness checks in one `switch`.
+const MAX_MARANGET_STEPS: usize = 100_000;
+
 /// Maximum fixed-size array length expanded as a finite product constructor in Maranget analysis.
 const MAX_EXHAUSTIVE_FIXED_LEN: u64 = 32;
+
+/// Shared step budget and limit-reporting state for Maranget pattern-matrix checks (`E5004`).
+struct MarangetBudget {
+    remaining: usize,
+    exceeded: bool,
+    reported: bool,
+}
+
+impl MarangetBudget {
+    /// Creates a new step budget capped at `limit` recursive visits.
+    fn new(limit: usize) -> Self {
+        Self {
+            remaining: limit,
+            exceeded: false,
+            reported: false,
+        }
+    }
+
+    /// Consumes one recursive step, marking the budget exceeded on depth or step overflow.
+    fn consume_step(&mut self, depth: usize) -> bool {
+        if self.exceeded {
+            return false;
+        }
+        if depth >= MAX_MARANGET_DEPTH || self.remaining == 0 {
+            self.exceeded = true;
+            return false;
+        }
+        self.remaining -= 1;
+        true
+    }
+}
 
 /// Controls whether destructuring bindings declare new symbols or fill Pass-1 pre-collected symbols.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1083,6 +1117,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         let entry_flow = self.state.flow.clone();
         let mut arm_exits: Vec<crate::flow::FlowEnv> = Vec::with_capacity(sw.cases.len());
         let mut covered_matrix: Vec<Vec<MatPat>> = Vec::new();
+        let mut budget = MarangetBudget::new(MAX_MARANGET_STEPS);
         let saved_scope = self.state.current_scope;
 
         for case in &sw.cases {
@@ -1102,27 +1137,37 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                     self.module.record_scope_span(*span, arm_scope);
                     let mut seen = HashSet::new();
                     let mat_pat = self.check_match_pattern(pattern, scrutinee_ty, &mut seen);
-                    if !self.types.is_error(scrutinee_ty)
-                        && !is_useful(
+                    let is_reachable = if self.types.is_error(scrutinee_ty) || budget.exceeded {
+                        true
+                    } else {
+                        let useful = is_useful(
                             self.types,
                             self.symbols,
                             &covered_matrix,
                             &[scrutinee_ty],
                             std::slice::from_ref(&mat_pat),
                             0,
-                        )
-                    {
-                        self.diagnostics.push(diagnostic::unreachable_code(
-                            self.file_id,
-                            *span,
-                            "Unreachable `case` arm in `switch` statement",
-                        ));
-                    }
+                            &mut budget,
+                        );
+                        if budget.exceeded {
+                            self.report_maranget_limit_once(&mut budget, *span);
+                            true
+                        } else if !useful {
+                            self.diagnostics.push(diagnostic::unreachable_code(
+                                self.file_id,
+                                *span,
+                                "Unreachable `case` arm in `switch` statement",
+                            ));
+                            false
+                        } else {
+                            true
+                        }
+                    };
                     if let Some(guard_expr) = guard {
                         let (guard_true, _guard_false) = self.eval_condition(guard_expr);
                         self.state.flow = guard_true;
-                    } else {
-                        // Guarded arms never contribute to exhaustiveness or cover later arms.
+                    } else if is_reachable && !budget.exceeded {
+                        // Guarded and unreachable arms never contribute to exhaustiveness or cover later arms.
                         covered_matrix.push(vec![mat_pat]);
                     }
                     for stmt in body {
@@ -1131,23 +1176,35 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 }
                 SwitchCase::Default { body, span } => {
                     self.module.record_scope_span(*span, arm_scope);
-                    if !self.types.is_error(scrutinee_ty)
-                        && !is_useful(
+                    let is_reachable = if self.types.is_error(scrutinee_ty) || budget.exceeded {
+                        true
+                    } else {
+                        let useful = is_useful(
                             self.types,
                             self.symbols,
                             &covered_matrix,
                             &[scrutinee_ty],
                             &[MatPat::Wild],
                             0,
-                        )
-                    {
-                        self.diagnostics.push(diagnostic::unreachable_code(
-                            self.file_id,
-                            *span,
-                            "Unreachable `default` arm in `switch` statement",
-                        ));
+                            &mut budget,
+                        );
+                        if budget.exceeded {
+                            self.report_maranget_limit_once(&mut budget, *span);
+                            true
+                        } else if !useful {
+                            self.diagnostics.push(diagnostic::unreachable_code(
+                                self.file_id,
+                                *span,
+                                "Unreachable `default` arm in `switch` statement",
+                            ));
+                            false
+                        } else {
+                            true
+                        }
+                    };
+                    if is_reachable && !budget.exceeded {
+                        covered_matrix.push(vec![MatPat::Wild]);
                     }
-                    covered_matrix.push(vec![MatPat::Wild]);
                     for stmt in body {
                         self.check_stmt(stmt);
                     }
@@ -1158,15 +1215,25 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             self.state.current_scope = saved_scope;
         }
 
-        let is_exhaustive = !self.types.is_error(scrutinee_ty)
-            && !is_useful(
+        let is_exhaustive = if self.types.is_error(scrutinee_ty) || budget.exceeded {
+            false
+        } else {
+            let missing = is_useful(
                 self.types,
                 self.symbols,
                 &covered_matrix,
                 &[scrutinee_ty],
                 &[MatPat::Wild],
                 0,
+                &mut budget,
             );
+            if budget.exceeded {
+                self.report_maranget_limit_once(&mut budget, sw.span);
+                false
+            } else {
+                !missing
+            }
+        };
         self.module.set_switch_exhaustive(stmt_id, is_exhaustive);
 
         if is_exhaustive {
@@ -1178,9 +1245,17 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         }
 
         if !self.types.is_error(scrutinee_ty)
+            && !budget.exceeded
+            && !is_exhaustive
             && requires_stmt_exhaustiveness(self.types, self.symbols, scrutinee_ty)
         {
-            self.check_exhaustiveness(&covered_matrix, scrutinee_ty, sw.span, "statement");
+            self.emit_missing_witness_diag(
+                &covered_matrix,
+                scrutinee_ty,
+                sw.span,
+                "statement",
+                &mut budget,
+            );
         }
     }
 
@@ -1205,6 +1280,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         let entry_flow = self.state.flow.clone();
         let mut arm_exits: Vec<crate::flow::FlowEnv> = Vec::with_capacity(arms.len());
         let mut covered_matrix: Vec<Vec<MatPat>> = Vec::new();
+        let mut budget = MarangetBudget::new(MAX_MARANGET_STEPS);
         let saved_scope = self.state.current_scope;
         let mut unified_ty: Option<TyId> = None;
         let mut had_arm_error = false;
@@ -1226,26 +1302,36 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                     self.module.record_scope_span(*span, arm_scope);
                     let mut seen = HashSet::new();
                     let mat_pat = self.check_match_pattern(pattern, scrutinee_ty, &mut seen);
-                    if !self.types.is_error(scrutinee_ty)
-                        && !is_useful(
+                    let is_reachable = if self.types.is_error(scrutinee_ty) || budget.exceeded {
+                        true
+                    } else {
+                        let useful = is_useful(
                             self.types,
                             self.symbols,
                             &covered_matrix,
                             &[scrutinee_ty],
                             std::slice::from_ref(&mat_pat),
                             0,
-                        )
-                    {
-                        self.diagnostics.push(diagnostic::unreachable_code(
-                            self.file_id,
-                            *span,
-                            "Unreachable `case` arm in `switch` expression",
-                        ));
-                    }
+                            &mut budget,
+                        );
+                        if budget.exceeded {
+                            self.report_maranget_limit_once(&mut budget, *span);
+                            true
+                        } else if !useful {
+                            self.diagnostics.push(diagnostic::unreachable_code(
+                                self.file_id,
+                                *span,
+                                "Unreachable `case` arm in `switch` expression",
+                            ));
+                            false
+                        } else {
+                            true
+                        }
+                    };
                     if let Some(guard_expr) = guard {
                         let (guard_true, _guard_false) = self.eval_condition(guard_expr);
                         self.state.flow = guard_true;
-                    } else {
+                    } else if is_reachable && !budget.exceeded {
                         covered_matrix.push(vec![mat_pat]);
                     }
                     if let Some(exp) = expected {
@@ -1256,23 +1342,35 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                 }
                 SwitchExprArm::Default { body, span } => {
                     self.module.record_scope_span(*span, arm_scope);
-                    if !self.types.is_error(scrutinee_ty)
-                        && !is_useful(
+                    let is_reachable = if self.types.is_error(scrutinee_ty) || budget.exceeded {
+                        true
+                    } else {
+                        let useful = is_useful(
                             self.types,
                             self.symbols,
                             &covered_matrix,
                             &[scrutinee_ty],
                             &[MatPat::Wild],
                             0,
-                        )
-                    {
-                        self.diagnostics.push(diagnostic::unreachable_code(
-                            self.file_id,
-                            *span,
-                            "Unreachable `default` arm in `switch` expression",
-                        ));
+                            &mut budget,
+                        );
+                        if budget.exceeded {
+                            self.report_maranget_limit_once(&mut budget, *span);
+                            true
+                        } else if !useful {
+                            self.diagnostics.push(diagnostic::unreachable_code(
+                                self.file_id,
+                                *span,
+                                "Unreachable `default` arm in `switch` expression",
+                            ));
+                            false
+                        } else {
+                            true
+                        }
+                    };
+                    if is_reachable && !budget.exceeded {
+                        covered_matrix.push(vec![MatPat::Wild]);
                     }
-                    covered_matrix.push(vec![MatPat::Wild]);
                     if let Some(exp) = expected {
                         self.check_expr(body, exp)
                     } else {
@@ -1300,8 +1398,16 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
 
         let is_exhaustive = if self.types.is_error(scrutinee_ty) {
             true
+        } else if budget.exceeded {
+            false
         } else {
-            self.check_exhaustiveness(&covered_matrix, scrutinee_ty, expr.span, "expression")
+            self.check_exhaustiveness(
+                &covered_matrix,
+                scrutinee_ty,
+                expr.span,
+                "expression",
+                &mut budget,
+            )
         };
         if is_exhaustive {
             self.state.flow = crate::flow::FlowEnv::join_many(arm_exits.iter());
@@ -1325,25 +1431,34 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
         self.record_node_type(expr.id, result_ty)
     }
 
-    /// Runs the Maranget exhaustiveness check and emits `E3004` with a missing witness if non-exhaustive.
-    fn check_exhaustiveness(
+    /// Emits `E5004` at most once per `switch` when Maranget analysis exceeds its depth or step budget.
+    fn report_maranget_limit_once(&mut self, budget: &mut MarangetBudget, span: Span) {
+        if !budget.reported {
+            budget.reported = true;
+            self.diagnostics.push(diagnostic::limit_exceeded(
+                self.file_id,
+                span,
+                "Pattern exhaustiveness analysis exceeded the maximum complexity limit",
+            ));
+        }
+    }
+
+    /// Computes a missing witness and emits `E3004`, or `E5004` if the Maranget budget overflows.
+    fn emit_missing_witness_diag(
         &mut self,
         covered: &[Vec<MatPat>],
         scrutinee_ty: TyId,
         span: Span,
         kind_label: &str,
-    ) -> bool {
-        if !is_useful(
-            self.types,
-            self.symbols,
-            covered,
-            &[scrutinee_ty],
-            &[MatPat::Wild],
-            0,
-        ) {
-            return true;
+        budget: &mut MarangetBudget,
+    ) {
+        let missing =
+            find_missing_witness(self.types, self.symbols, covered, &[scrutinee_ty], 0, budget);
+        if budget.exceeded {
+            self.report_maranget_limit_once(budget, span);
+            return;
         }
-        let witness = find_missing_witness(self.types, self.symbols, covered, &[scrutinee_ty], 0)
+        let witness = missing
             .and_then(|ws| ws.into_iter().next())
             .unwrap_or_else(|| "_".to_string());
         self.diagnostics.push(
@@ -1357,6 +1472,34 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             )
             .with_hint("Add the missing `case` arm(s) or a `default` branch."),
         );
+    }
+
+    /// Runs the Maranget exhaustiveness check and emits `E3004` with a missing witness if non-exhaustive.
+    fn check_exhaustiveness(
+        &mut self,
+        covered: &[Vec<MatPat>],
+        scrutinee_ty: TyId,
+        span: Span,
+        kind_label: &str,
+        budget: &mut MarangetBudget,
+    ) -> bool {
+        let missing = is_useful(
+            self.types,
+            self.symbols,
+            covered,
+            &[scrutinee_ty],
+            &[MatPat::Wild],
+            0,
+            budget,
+        );
+        if budget.exceeded {
+            self.report_maranget_limit_once(budget, span);
+            return false;
+        }
+        if !missing {
+            return true;
+        }
+        self.emit_missing_witness_diag(covered, scrutinee_ty, span, kind_label, budget);
         false
     }
 
@@ -1568,6 +1711,10 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                         &ty_str,
                         "void",
                     ));
+                    return MatPat::Ctor {
+                        ctor: Ctor::Opaque,
+                        args: Vec::new(),
+                    };
                 }
                 MatPat::Ctor {
                     ctor: Ctor::Product { arity: 0 },
@@ -2015,12 +2162,14 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             };
         }
 
+        let mut type_mismatched = false;
         if !self.types.is_error(unwrapped) {
             let matches_ty = matches!(
                 self.types.get(unwrapped),
                 Ty::Named { symbol, .. } if *symbol == sym_id
             );
             if !matches_ty {
+                type_mismatched = true;
                 let expected_str = self.types.format_ty(unwrapped, self.symbols);
                 let found_name = self.symbols.get(sym_id).name.clone();
                 self.diagnostics.push(diagnostic::type_mismatch(
@@ -2096,6 +2245,12 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
             }
         }
 
+        if type_mismatched {
+            return MatPat::Ctor {
+                ctor: Ctor::Opaque,
+                args: Vec::new(),
+            };
+        }
         if let SymbolKind::Struct {
             fields: decl_fields,
             ..
@@ -2577,7 +2732,10 @@ fn ctor_arg_types(
         Ctor::Product { .. } => match types.get(unwrapped).clone() {
             Ty::Tuple(elems) => elems,
             Ty::AnonymousStruct { fields, .. } => fields.into_iter().map(|f| f.ty).collect(),
-            Ty::FixedArray { elem, len } => vec![elem; len as usize],
+            Ty::FixedArray { elem, len } if len <= MAX_EXHAUSTIVE_FIXED_LEN => {
+                vec![elem; len as usize]
+            }
+            Ty::FixedArray { .. } => Vec::new(),
             Ty::Named { symbol, type_args } => match symbols.get(symbol).kind.clone() {
                 SymbolKind::Struct {
                     type_params,
@@ -2683,6 +2841,14 @@ fn default_matrix(matrix: &[Vec<MatPat>]) -> Vec<Vec<MatPat>> {
         .collect()
 }
 
+/// Returns `true` when `matrix` contains a row consisting solely of wildcards.
+#[inline]
+fn has_all_wild_row(matrix: &[Vec<MatPat>]) -> bool {
+    matrix
+        .iter()
+        .any(|r| r.iter().all(|p| matches!(p, MatPat::Wild)))
+}
+
 /// Maranget usefulness predicate: returns `true` if `row` matches at least one value not covered by `matrix`.
 fn is_useful(
     types: &mut TypeInterner,
@@ -2691,12 +2857,16 @@ fn is_useful(
     col_tys: &[TyId],
     row: &[MatPat],
     depth: usize,
+    budget: &mut MarangetBudget,
 ) -> bool {
-    if depth >= MAX_MARANGET_DEPTH {
+    if !budget.consume_step(depth) {
         return true;
     }
     if matrix.is_empty() {
         return true;
+    }
+    if has_all_wild_row(matrix) {
+        return false;
     }
     if col_tys.is_empty() || row.is_empty() {
         return false;
@@ -2710,14 +2880,27 @@ fn is_useful(
             ctor: Ctor::Opaque, ..
         } => {
             let def = default_matrix(matrix);
-            is_useful(types, symbols, &def, rest_tys, &row[1..], depth + 1)
+            is_useful(types, symbols, &def, rest_tys, &row[1..], depth + 1, budget)
         }
         MatPat::Ctor { ctor, .. } => {
-            let spec_mat = specialize_matrix(matrix, ctor);
             let mut spec_tys = ctor_arg_types(types, symbols, first_col_ty, ctor);
+            // Fall back safely if a mismatched or oversized constructor does not match the column arity.
+            if spec_tys.len() != ctor_arity(ctor) {
+                let def = default_matrix(matrix);
+                return is_useful(types, symbols, &def, rest_tys, &row[1..], depth + 1, budget);
+            }
+            let spec_mat = specialize_matrix(matrix, ctor);
             spec_tys.extend_from_slice(rest_tys);
             let spec_row = specialize_row(row, ctor).expect("row matches its own ctor");
-            is_useful(types, symbols, &spec_mat, &spec_tys, &spec_row, depth + 1)
+            is_useful(
+                types,
+                symbols,
+                &spec_mat,
+                &spec_tys,
+                &spec_row,
+                depth + 1,
+                budget,
+            )
         }
         MatPat::Wild => {
             let mut present = HashSet::new();
@@ -2732,31 +2915,49 @@ fn is_useful(
                 let is_complete = all_ctors.iter().all(|c| present.contains(c));
                 if is_complete {
                     return all_ctors.iter().any(|ctor| {
-                        let spec_mat = specialize_matrix(matrix, ctor);
+                        if budget.exceeded {
+                            return true;
+                        }
                         let mut spec_tys = ctor_arg_types(types, symbols, first_col_ty, ctor);
+                        if spec_tys.len() != ctor_arity(ctor) {
+                            return true;
+                        }
+                        let spec_mat = specialize_matrix(matrix, ctor);
                         spec_tys.extend_from_slice(rest_tys);
                         let mut spec_row = vec![MatPat::Wild; ctor_arity(ctor)];
                         spec_row.extend_from_slice(&row[1..]);
-                        is_useful(types, symbols, &spec_mat, &spec_tys, &spec_row, depth + 1)
+                        is_useful(
+                            types,
+                            symbols,
+                            &spec_mat,
+                            &spec_tys,
+                            &spec_row,
+                            depth + 1,
+                            budget,
+                        )
                     });
                 }
             }
             let def = default_matrix(matrix);
-            is_useful(types, symbols, &def, rest_tys, &row[1..], depth + 1)
+            is_useful(types, symbols, &def, rest_tys, &row[1..], depth + 1, budget)
         }
     }
 }
 
-/// Computes a human-readable example pattern uncovered by `matrix`, or `None` if exhaustive.
+/// Computes a human-readable example pattern uncovered by `matrix`, or `None` if exhaustive or limit-exceeded.
 fn find_missing_witness(
     types: &mut TypeInterner,
     symbols: &SymbolTable,
     matrix: &[Vec<MatPat>],
     col_tys: &[TyId],
     depth: usize,
+    budget: &mut MarangetBudget,
 ) -> Option<Vec<String>> {
-    if depth >= MAX_MARANGET_DEPTH {
-        return Some(vec!["_".to_string(); col_tys.len()]);
+    if !budget.consume_step(depth) {
+        return None;
+    }
+    if has_all_wild_row(matrix) {
+        return None;
     }
     if col_tys.is_empty() {
         return matrix.is_empty().then(Vec::new);
@@ -2776,13 +2977,19 @@ fn find_missing_witness(
         let is_complete = all_ctors.iter().all(|c| present.contains(c));
         if is_complete {
             for ctor in &all_ctors {
-                let spec_mat = specialize_matrix(matrix, ctor);
+                if budget.exceeded {
+                    return None;
+                }
                 let mut spec_tys = ctor_arg_types(types, symbols, first_col_ty, ctor);
+                let arity = ctor_arity(ctor);
+                if spec_tys.len() != arity {
+                    return Some(vec!["_".to_string(); col_tys.len()]);
+                }
+                let spec_mat = specialize_matrix(matrix, ctor);
                 spec_tys.extend_from_slice(rest_tys);
                 if let Some(mut sub) =
-                    find_missing_witness(types, symbols, &spec_mat, &spec_tys, depth + 1)
+                    find_missing_witness(types, symbols, &spec_mat, &spec_tys, depth + 1, budget)
                 {
-                    let arity = ctor_arity(ctor);
                     let arg_strs: Vec<String> = sub.drain(..arity).collect();
                     let head = format_ctor_witness(types, symbols, first_col_ty, ctor, &arg_strs);
                     sub.insert(0, head);
@@ -2792,7 +2999,8 @@ fn find_missing_witness(
             return None;
         }
         let def = default_matrix(matrix);
-        let mut rest_witness = find_missing_witness(types, symbols, &def, rest_tys, depth + 1)?;
+        let mut rest_witness =
+            find_missing_witness(types, symbols, &def, rest_tys, depth + 1, budget)?;
         let missing = all_ctors.iter().find(|c| !present.contains(*c));
         let head = match missing {
             Some(ctor) => {
@@ -2806,7 +3014,7 @@ fn find_missing_witness(
     }
 
     let def = default_matrix(matrix);
-    let mut rest_witness = find_missing_witness(types, symbols, &def, rest_tys, depth + 1)?;
+    let mut rest_witness = find_missing_witness(types, symbols, &def, rest_tys, depth + 1, budget)?;
     rest_witness.insert(0, "_".to_string());
     Some(rest_witness)
 }

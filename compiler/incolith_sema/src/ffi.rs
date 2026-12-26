@@ -8,7 +8,7 @@
 //! `unsafe` boundary enforcement (`E4001`), callback capture rejection (`E4003`),
 //! `#[repr(...)]` layout rules (`E4004`), and `CString` / `c"..."` safety (`E4005`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use incolith_ast::{
     AssignOp, Attribute, AttributeInput, BinaryOp, BindingTarget, Block, ClassMember, Decl,
@@ -988,6 +988,12 @@ impl<'a> SignatureFfiChecker<'a> {
     }
 }
 
+/// Memoization cache for [`check_ffi_safe_ty_memo`] to prevent exponential DAG traversal.
+#[derive(Default)]
+struct FfiSafeCache {
+    results: HashMap<(TyId, bool, bool), Result<(), &'static str>>,
+}
+
 /// Checks whether `ty` is FFI-safe, returning a descriptive error reason on failure.
 pub(crate) fn check_ffi_safe_ty(
     types: &TypeInterner,
@@ -998,8 +1004,40 @@ pub(crate) fn check_ffi_safe_ty(
     allow_fixed_array: bool,
     visited: &mut HashSet<SymbolId>,
 ) -> Result<(), &'static str> {
+    let mut cache = FfiSafeCache::default();
+    let mut hit_cycle = false;
+    check_ffi_safe_ty_memo(
+        types,
+        symbols,
+        prelude,
+        ty,
+        allow_void_never,
+        allow_fixed_array,
+        visited,
+        &mut cache,
+        &mut hit_cycle,
+    )
+}
+
+/// Memoized helper backing [`check_ffi_safe_ty`].
+#[allow(clippy::too_many_arguments)]
+fn check_ffi_safe_ty_memo(
+    types: &TypeInterner,
+    symbols: &SymbolTable,
+    prelude: &PreludeSymbols,
+    ty: TyId,
+    allow_void_never: bool,
+    allow_fixed_array: bool,
+    visited: &mut HashSet<SymbolId>,
+    cache: &mut FfiSafeCache,
+    hit_cycle: &mut bool,
+) -> Result<(), &'static str> {
     if ty.is_dummy() || types.is_error(ty) {
         return Ok(());
+    }
+    let key = (ty, allow_void_never, allow_fixed_array);
+    if let Some(&cached) = cache.results.get(&key) {
+        return cached;
     }
     match types.get(ty) {
         Ty::Primitive(p) => match p {
@@ -1035,7 +1073,17 @@ pub(crate) fn check_ffi_safe_ty(
                     "fixed-length arrays `T[N]` are not allowed directly in `extern` signatures; pass `*T` / `*const T` with a length",
                 );
             }
-            check_ffi_safe_ty(types, symbols, prelude, *elem, false, true, visited)
+            check_ffi_safe_ty_memo(
+                types,
+                symbols,
+                prelude,
+                *elem,
+                false,
+                true,
+                visited,
+                cache,
+                hit_cycle,
+            )
         }
         Ty::Function(fn_ty) => {
             if fn_ty.type_param_count > 0 {
@@ -1045,7 +1093,7 @@ pub(crate) fn check_ffi_safe_ty(
                 if param.is_rest {
                     return Err("Incolith rest parameters cannot cross the C ABI");
                 }
-                check_ffi_safe_ty(
+                check_ffi_safe_ty_memo(
                     types,
                     symbols,
                     prelude,
@@ -1053,9 +1101,11 @@ pub(crate) fn check_ffi_safe_ty(
                     false,
                     false,
                     visited,
+                    cache,
+                    hit_cycle,
                 )?;
             }
-            check_ffi_safe_ty(
+            check_ffi_safe_ty_memo(
                 types,
                 symbols,
                 prelude,
@@ -1063,6 +1113,8 @@ pub(crate) fn check_ffi_safe_ty(
                 true,
                 false,
                 visited,
+                cache,
+                hit_cycle,
             )
         }
         Ty::Named { symbol, type_args } => {
@@ -1073,7 +1125,7 @@ pub(crate) fn check_ffi_safe_ty(
                     types.get(inner),
                     Ty::Pointer { .. } | Ty::Primitive(PrimitiveTy::Rawptr)
                 ) || (matches!(types.get(inner), Ty::Function(_))
-                    && check_ffi_safe_ty(
+                    && check_ffi_safe_ty_memo(
                         types,
                         symbols,
                         prelude,
@@ -1081,6 +1133,8 @@ pub(crate) fn check_ffi_safe_ty(
                         false,
                         false,
                         visited,
+                        cache,
+                        hit_cycle,
                     )
                     .is_ok());
                 if is_npo {
@@ -1123,8 +1177,10 @@ pub(crate) fn check_ffi_safe_ty(
                 }
                 SymbolKind::Struct { fields, .. } => {
                     if !visited.insert(*symbol) {
+                        *hit_cycle = true;
                         return Ok(());
                     }
+                    let mut local_cycle = false;
                     let mut result = Ok(());
                     for &f_sym in fields {
                         let f_info = symbols.get(f_sym);
@@ -1138,7 +1194,7 @@ pub(crate) fn check_ffi_safe_ty(
                             continue;
                         }
                         if let Some(f_ty) = f_info.ty {
-                            if let Err(reason) = check_ffi_safe_ty(
+                            if let Err(reason) = check_ffi_safe_ty_memo(
                                 types,
                                 symbols,
                                 prelude,
@@ -1146,6 +1202,8 @@ pub(crate) fn check_ffi_safe_ty(
                                 false,
                                 true,
                                 visited,
+                                cache,
+                                &mut local_cycle,
                             ) {
                                 result = Err(reason);
                                 break;
@@ -1153,6 +1211,12 @@ pub(crate) fn check_ffi_safe_ty(
                         }
                     }
                     visited.remove(symbol);
+                    if result.is_err() || !local_cycle {
+                        cache.results.insert(key, result);
+                    }
+                    if local_cycle {
+                        *hit_cycle = true;
+                    }
                     result
                 }
                 _ => Err("type is not C-ABI compatible"),

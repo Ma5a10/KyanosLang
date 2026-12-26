@@ -769,3 +769,28 @@ function test(b: Box): void {
         SemaErrorCode::InaccessibleMember
     ));
 }
+
+/// Verifies expanding generic `interface` conformance terminates instead of overflowing the stack (FIN-CRIT-02).
+#[test]
+fn expanding_generic_interface_does_not_stack_overflow() {
+    let out = run_sema(
+        r#"
+interface Grow<T> {
+    next(): Grow<T[]>;
+}
+class Impl<T> {
+    next(): Impl<T[]> {
+        return new Impl<T[]>();
+    }
+}
+function test(): void {
+    let g: Grow<int> = new Impl<int>();
+}
+"#,
+    );
+    assert!(
+        has_error_code(&out, SemaErrorCode::TypeMismatch) || out.has_errors(),
+        "expected conformance rejection without overflow, got: {:?}",
+        out.diagnostics()
+    );
+}

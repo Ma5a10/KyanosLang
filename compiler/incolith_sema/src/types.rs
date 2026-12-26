@@ -453,6 +453,15 @@ impl TypeInterner {
         }
     }
 
+    /// Maximum number of distinct types interned in a single [`TypeInterner`] to bound memory under type-expansion attacks.
+    const MAX_INTERNED_TYPES: usize = 200_000;
+
+    /// Maximum formatted byte length emitted by [`TypeInterner::format_ty`] before truncating with `...`.
+    const MAX_FORMAT_TY_LEN: usize = 2048;
+
+    /// Maximum recursion depth traversed by [`TypeInterner::format_ty`].
+    const MAX_FORMAT_TY_DEPTH: usize = 64;
+
     /// Interns `ty`, returning an existing [`TyId`] if an identical canonical type exists.
     ///
     /// For [`Ty::AnonymousStruct`], fields and methods are sorted by `name` before lookup.
@@ -464,6 +473,9 @@ impl TypeInterner {
 
         if let Some(&existing) = self.map.get(&ty) {
             return existing;
+        }
+        if self.types.len() >= Self::MAX_INTERNED_TYPES {
+            return self.error_id;
         }
 
         let id = TyId::new(self.types.len() as u32);
@@ -703,176 +715,307 @@ impl TypeInterner {
 
     /// Returns `true` if `id` or any nested component type contains an unresolved inference variable.
     pub fn contains_unresolved(&self, id: TyId) -> bool {
-        if id.is_dummy() {
+        let mut visited = std::collections::HashSet::new();
+        self.contains_unresolved_memo(id, &mut visited)
+    }
+
+    /// Memoized helper backing [`TypeInterner::contains_unresolved`] to avoid DAG blow-up.
+    fn contains_unresolved_memo(
+        &self,
+        id: TyId,
+        visited: &mut std::collections::HashSet<TyId>,
+    ) -> bool {
+        if id.is_dummy() || !visited.insert(id) {
             return false;
         }
         match self.get(id) {
             Ty::IntLiteral(_) | Ty::TypeVar(_) => true,
             Ty::Pointer { elem, .. } | Ty::Reference { elem, .. } | Ty::FixedArray { elem, .. } => {
-                self.contains_unresolved(*elem)
+                self.contains_unresolved_memo(*elem, visited)
             }
-            Ty::Tuple(elems) => elems.iter().any(|&e| self.contains_unresolved(e)),
+            Ty::Tuple(elems) => elems
+                .iter()
+                .any(|&e| self.contains_unresolved_memo(e, visited)),
             Ty::AnonymousStruct { fields, methods } => {
-                fields.iter().any(|f| self.contains_unresolved(f.ty))
-                    || methods.iter().any(|m| self.contains_unresolved(m.sig))
+                fields
+                    .iter()
+                    .any(|f| self.contains_unresolved_memo(f.ty, visited))
+                    || methods
+                        .iter()
+                        .any(|m| self.contains_unresolved_memo(m.sig, visited))
             }
             Ty::Function(func) => {
-                func.params.iter().any(|p| self.contains_unresolved(p.ty))
-                    || self.contains_unresolved(func.ret)
+                func.params
+                    .iter()
+                    .any(|p| self.contains_unresolved_memo(p.ty, visited))
+                    || self.contains_unresolved_memo(func.ret, visited)
                     || func
                         .type_predicate
                         .as_ref()
-                        .is_some_and(|p| self.contains_unresolved(p.target_ty))
+                        .is_some_and(|p| self.contains_unresolved_memo(p.target_ty, visited))
             }
-            Ty::Named { type_args, .. } => type_args.iter().any(|&a| self.contains_unresolved(a)),
+            Ty::Named { type_args, .. } => type_args
+                .iter()
+                .any(|&a| self.contains_unresolved_memo(a, visited)),
             Ty::Primitive(_) | Ty::TypeParam { .. } | Ty::SelfType | Ty::Error => false,
         }
     }
 
-    /// Formats `id` into a human-readable type string using `symbols` for nominal names.
+    /// Formats `id` into a human-readable type string using `symbols`, bounding depth and length.
     pub fn format_ty(&self, id: TyId, symbols: &SymbolTable) -> String {
-        if id.is_dummy() {
-            return "<unknown>".to_string();
+        let mut out = String::new();
+        let mut truncated = false;
+        self.write_ty(id, symbols, &mut out, 0, &mut truncated);
+        out
+    }
+
+    /// Appends a bounded, human-readable representation of `id` into `out`.
+    fn write_ty(
+        &self,
+        id: TyId,
+        symbols: &SymbolTable,
+        out: &mut String,
+        depth: usize,
+        truncated: &mut bool,
+    ) {
+        if *truncated {
+            return;
         }
+        if depth >= Self::MAX_FORMAT_TY_DEPTH || out.len() >= Self::MAX_FORMAT_TY_LEN {
+            out.push_str("...");
+            *truncated = true;
+            return;
+        }
+        if id.is_dummy() {
+            out.push_str("<unknown>");
+            return;
+        }
+        let next = depth + 1;
         match self.get(id) {
-            Ty::Primitive(prim) => prim.canonical_name().to_string(),
+            Ty::Primitive(prim) => out.push_str(prim.canonical_name()),
             Ty::Pointer { is_const, elem } => {
-                if *is_const {
-                    format!("*const {}", self.format_ty(*elem, symbols))
-                } else {
-                    format!("*{}", self.format_ty(*elem, symbols))
-                }
+                out.push_str(if *is_const { "*const " } else { "*" });
+                self.write_ty(*elem, symbols, out, next, truncated);
             }
             Ty::Reference { is_const, elem } => {
-                if *is_const {
-                    format!("&const {}", self.format_ty(*elem, symbols))
-                } else {
-                    format!("&{}", self.format_ty(*elem, symbols))
-                }
+                out.push_str(if *is_const { "&const " } else { "&" });
+                self.write_ty(*elem, symbols, out, next, truncated);
             }
             Ty::FixedArray { elem, len } => {
-                format!("{}[{}]", self.format_ty_atom(*elem, symbols), len)
+                self.write_ty_atom(*elem, symbols, out, next, truncated);
+                if !*truncated {
+                    out.push('[');
+                    out.push_str(&len.to_string());
+                    out.push(']');
+                }
             }
             Ty::Tuple(elems) => {
-                let parts: Vec<String> =
-                    elems.iter().map(|&e| self.format_ty(e, symbols)).collect();
-                format!("[{}]", parts.join(", "))
+                out.push('[');
+                for (idx, &e) in elems.iter().enumerate() {
+                    if *truncated {
+                        return;
+                    }
+                    if idx > 0 {
+                        out.push_str(", ");
+                    }
+                    self.write_ty(e, symbols, out, next, truncated);
+                }
+                if !*truncated {
+                    out.push(']');
+                }
             }
             Ty::AnonymousStruct { fields, methods } => {
                 if fields.is_empty() && methods.is_empty() {
-                    return "{}".to_string();
+                    out.push_str("{}");
+                    return;
                 }
-                let mut parts = Vec::with_capacity(fields.len() + methods.len());
+                out.push_str("{ ");
+                let mut first = true;
                 for f in fields {
-                    let prefix = if f.is_readonly { "readonly " } else { "" };
-                    let opt = if f.is_optional { "?" } else { "" };
-                    parts.push(format!(
-                        "{}{}{}: {}",
-                        prefix,
-                        f.name,
-                        opt,
-                        self.format_ty(f.ty, symbols)
-                    ));
+                    if *truncated {
+                        return;
+                    }
+                    if !first {
+                        out.push_str(", ");
+                    }
+                    first = false;
+                    if f.is_readonly {
+                        out.push_str("readonly ");
+                    }
+                    out.push_str(&f.name);
+                    if f.is_optional {
+                        out.push('?');
+                    }
+                    out.push_str(": ");
+                    self.write_ty(f.ty, symbols, out, next, truncated);
                 }
                 for m in methods {
-                    let opt = if m.is_optional { "?" } else { "" };
-                    let sig_str = self.format_ty(m.sig, symbols);
-                    parts.push(format!("{}{}: {}", m.name, opt, sig_str));
+                    if *truncated {
+                        return;
+                    }
+                    if !first {
+                        out.push_str(", ");
+                    }
+                    first = false;
+                    out.push_str(&m.name);
+                    if m.is_optional {
+                        out.push('?');
+                    }
+                    out.push_str(": ");
+                    self.write_ty(m.sig, symbols, out, next, truncated);
                 }
-                format!("{{ {} }}", parts.join(", "))
+                if !*truncated {
+                    out.push_str(" }");
+                }
             }
             Ty::Function(func) => {
-                let mut params: Vec<String> = func
-                    .params
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, p)| {
-                        let rest = if p.is_rest { "..." } else { "" };
-                        let ro = if p.is_readonly { "readonly " } else { "" };
-                        let opt = if p.is_optional { "?" } else { "" };
-                        let ty_str = if p.is_question_optional {
-                            match self.get(p.ty) {
-                                Ty::Named { symbol, type_args }
-                                    if symbols.get(*symbol).is_builtin
-                                        && symbols.get(*symbol).name == "Option"
-                                        && type_args.len() == 1 =>
-                                {
-                                    self.format_ty(type_args[0], symbols)
-                                }
-                                _ => self.format_ty(p.ty, symbols),
-                            }
-                        } else {
-                            self.format_ty(p.ty, symbols)
-                        };
-                        format!("{}{}arg{}{}: {}", rest, ro, idx, opt, ty_str)
-                    })
-                    .collect();
-                if func.is_variadic {
-                    params.push("...".to_string());
+                if func.type_param_count > 0 {
+                    out.push('<');
+                    out.push_str(&func.type_param_count.to_string());
+                    out.push('>');
                 }
-                let tparams = if func.type_param_count > 0 {
-                    format!("<{}>", func.type_param_count)
-                } else {
-                    String::new()
-                };
-                let ret_str = match &func.type_predicate {
-                    Some(pred) => {
-                        format!(
-                            "arg{} is {}",
-                            pred.param_index,
-                            self.format_ty(pred.target_ty, symbols)
-                        )
+                out.push('(');
+                for (idx, p) in func.params.iter().enumerate() {
+                    if *truncated {
+                        return;
                     }
-                    None => self.format_ty(func.ret, symbols),
-                };
-                format!("{}({}) => {}", tparams, params.join(", "), ret_str)
+                    if idx > 0 {
+                        out.push_str(", ");
+                    }
+                    if p.is_rest {
+                        out.push_str("...");
+                    }
+                    if p.is_readonly {
+                        out.push_str("readonly ");
+                    }
+                    out.push_str("arg");
+                    out.push_str(&idx.to_string());
+                    if p.is_optional {
+                        out.push('?');
+                    }
+                    out.push_str(": ");
+                    let eff_ty = if p.is_question_optional {
+                        match self.get(p.ty) {
+                            Ty::Named { symbol, type_args }
+                                if symbols.get(*symbol).is_builtin
+                                    && symbols.get(*symbol).name == "Option"
+                                    && type_args.len() == 1 =>
+                            {
+                                type_args[0]
+                            }
+                            _ => p.ty,
+                        }
+                    } else {
+                        p.ty
+                    };
+                    self.write_ty(eff_ty, symbols, out, next, truncated);
+                }
+                if func.is_variadic && !*truncated {
+                    if !func.params.is_empty() {
+                        out.push_str(", ");
+                    }
+                    out.push_str("...");
+                }
+                if *truncated {
+                    return;
+                }
+                out.push_str(") => ");
+                match &func.type_predicate {
+                    Some(pred) => {
+                        out.push_str("arg");
+                        out.push_str(&pred.param_index.to_string());
+                        out.push_str(" is ");
+                        self.write_ty(pred.target_ty, symbols, out, next, truncated);
+                    }
+                    None => self.write_ty(func.ret, symbols, out, next, truncated),
+                }
             }
             Ty::Named { symbol, type_args } => {
                 let sym = symbols.get(*symbol);
                 if sym.is_builtin && sym.name == "Option" && type_args.len() == 1 {
-                    return format!("{}?", self.format_ty_atom(type_args[0], symbols));
+                    self.write_ty_atom(type_args[0], symbols, out, next, truncated);
+                    if !*truncated {
+                        out.push('?');
+                    }
+                    return;
                 }
                 if sym.is_builtin && sym.name == "Array" && type_args.len() == 1 {
-                    return format!("{}[]", self.format_ty_atom(type_args[0], symbols));
+                    self.write_ty_atom(type_args[0], symbols, out, next, truncated);
+                    if !*truncated {
+                        out.push_str("[]");
+                    }
+                    return;
                 }
                 if sym.is_builtin && sym.name == "ReadonlyArray" && type_args.len() == 1 {
-                    return format!("readonly {}[]", self.format_ty_atom(type_args[0], symbols));
+                    out.push_str("readonly ");
+                    self.write_ty_atom(type_args[0], symbols, out, next, truncated);
+                    if !*truncated {
+                        out.push_str("[]");
+                    }
+                    return;
                 }
-                if type_args.is_empty() {
-                    sym.name.clone()
-                } else {
-                    let args: Vec<String> = type_args
-                        .iter()
-                        .map(|&a| self.format_ty(a, symbols))
-                        .collect();
-                    format!("{}<{}>", sym.name, args.join(", "))
+                out.push_str(&sym.name);
+                if !type_args.is_empty() {
+                    out.push('<');
+                    for (idx, &a) in type_args.iter().enumerate() {
+                        if *truncated {
+                            return;
+                        }
+                        if idx > 0 {
+                            out.push_str(", ");
+                        }
+                        self.write_ty(a, symbols, out, next, truncated);
+                    }
+                    if !*truncated {
+                        out.push('>');
+                    }
                 }
             }
-            Ty::TypeParam { symbol, .. } => symbols.get(*symbol).name.clone(),
-            Ty::SelfType => "Self".to_string(),
-            Ty::IntLiteral(_) => "{integer}".to_string(),
-            Ty::TypeVar(var) => format!("?T{}", var.as_u32()),
-            Ty::Error => "<error>".to_string(),
+            Ty::TypeParam { symbol, .. } => out.push_str(&symbols.get(*symbol).name),
+            Ty::SelfType => out.push_str("Self"),
+            Ty::IntLiteral(_) => out.push_str("{integer}"),
+            Ty::TypeVar(var) => {
+                out.push_str("?T");
+                out.push_str(&var.as_u32().to_string());
+            }
+            Ty::Error => out.push_str("<error>"),
         }
     }
 
-    /// Formats a type as an atomic postfix base (wrapping complex prefix/function types in `(...)`).
-    fn format_ty_atom(&self, id: TyId, symbols: &SymbolTable) -> String {
-        if id.is_dummy() {
-            return "<unknown>".to_string();
+    /// Appends a type as an atomic postfix base (wrapping complex prefix/function types in `(...)`).
+    fn write_ty_atom(
+        &self,
+        id: TyId,
+        symbols: &SymbolTable,
+        out: &mut String,
+        depth: usize,
+        truncated: &mut bool,
+    ) {
+        if *truncated {
+            return;
         }
-        match self.get(id) {
-            Ty::Function(_) | Ty::Pointer { .. } | Ty::Reference { .. } => {
-                format!("({})", self.format_ty(id, symbols))
-            }
+        if id.is_dummy() {
+            out.push_str("<unknown>");
+            return;
+        }
+        let needs_parens = matches!(
+            self.get(id),
+            Ty::Function(_) | Ty::Pointer { .. } | Ty::Reference { .. }
+        ) || matches!(
+            self.get(id),
             Ty::Named { symbol, type_args }
                 if symbols.get(*symbol).is_builtin
                     && symbols.get(*symbol).name == "ReadonlyArray"
-                    && type_args.len() == 1 =>
-            {
-                format!("({})", self.format_ty(id, symbols))
+                    && type_args.len() == 1
+        );
+        if needs_parens {
+            out.push('(');
+            self.write_ty(id, symbols, out, depth, truncated);
+            if !*truncated {
+                out.push(')');
             }
-            _ => self.format_ty(id, symbols),
+        } else {
+            self.write_ty(id, symbols, out, depth, truncated);
         }
     }
 }

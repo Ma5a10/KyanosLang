@@ -31,6 +31,9 @@ use crate::prelude::PreludeSymbols;
 use crate::symbol::{BindingKind, ModuleId, SymbolId, SymbolKind, SymbolTable};
 use crate::types::{PrimitiveTy, Ty, TyId, TypeInterner};
 
+/// Cache key combining a type id with its canonical sorted type-parameter substitutions.
+type SendableCacheKey = (TyId, Vec<(SymbolId, TyId)>);
+
 // ---------------------------------------------------------------------------
 // Layer 1: Pass 3 Real-Time Flow Environment
 // ---------------------------------------------------------------------------
@@ -3091,6 +3094,20 @@ impl<'a> Pass4Checker<'a> {
         type_arg_map: &HashMap<SymbolId, TyId>,
         active: &mut HashSet<TyId>,
     ) -> bool {
+        let mut cache = HashMap::new();
+        let mut hit_cycle = false;
+        self.is_sendable_ty_memo(ty, type_arg_map, active, &mut cache, &mut hit_cycle)
+    }
+
+    /// Memoized helper backing [`FlowSafetyChecker::is_sendable_ty`] to prevent DAG blow-up.
+    fn is_sendable_ty_memo(
+        &self,
+        ty: TyId,
+        type_arg_map: &HashMap<SymbolId, TyId>,
+        active: &mut HashSet<TyId>,
+        cache: &mut HashMap<SendableCacheKey, bool>,
+        hit_cycle: &mut bool,
+    ) -> bool {
         if ty.is_dummy() {
             return true;
         }
@@ -3098,14 +3115,29 @@ impl<'a> Pass4Checker<'a> {
         // parameters are deferred until instantiation or `spawn` boundary.
         if let Ty::TypeParam { symbol, .. } = self.types().get(ty) {
             return match type_arg_map.get(symbol).copied() {
-                Some(mapped) if mapped != ty => self.is_sendable_ty(mapped, type_arg_map, active),
+                Some(mapped) if mapped != ty => {
+                    self.is_sendable_ty_memo(mapped, type_arg_map, active, cache, hit_cycle)
+                }
                 _ => true,
             };
         }
+        let cache_key = if type_arg_map.is_empty() {
+            (ty, Vec::new())
+        } else {
+            let mut entries: Vec<(SymbolId, TyId)> =
+                type_arg_map.iter().map(|(&k, &v)| (k, v)).collect();
+            entries.sort_by_key(|(k, _)| k.as_u32());
+            (ty, entries)
+        };
+        if let Some(&cached) = cache.get(&cache_key) {
+            return cached;
+        }
         if !active.insert(ty) {
+            *hit_cycle = true;
             return true;
         }
 
+        let mut local_cycle = false;
         let result =
             match self.types().get(ty) {
                 Ty::Error | Ty::TypeVar(_) | Ty::IntLiteral(_) | Ty::SelfType => true,
@@ -3114,19 +3146,27 @@ impl<'a> Pass4Checker<'a> {
                     PrimitiveTy::Rawptr | PrimitiveTy::Void | PrimitiveTy::Never
                 ),
                 Ty::Pointer { .. } | Ty::Reference { .. } | Ty::Function(_) => false,
-                Ty::FixedArray { elem, .. } => self.is_sendable_ty(*elem, type_arg_map, active),
-                Ty::Tuple(elems) => elems
-                    .iter()
-                    .all(|&e| self.is_sendable_ty(e, type_arg_map, active)),
-                Ty::AnonymousStruct { fields, .. } => fields
-                    .iter()
-                    .all(|f| self.is_sendable_ty(f.ty, type_arg_map, active)),
+                Ty::FixedArray { elem, .. } => {
+                    self.is_sendable_ty_memo(*elem, type_arg_map, active, cache, &mut local_cycle)
+                }
+                Ty::Tuple(elems) => elems.iter().all(|&e| {
+                    self.is_sendable_ty_memo(e, type_arg_map, active, cache, &mut local_cycle)
+                }),
+                Ty::AnonymousStruct { fields, .. } => fields.iter().all(|f| {
+                    self.is_sendable_ty_memo(f.ty, type_arg_map, active, cache, &mut local_cycle)
+                }),
                 Ty::Named { symbol, type_args } => {
                     let p = self.prelude();
                     if *symbol == p.channel {
-                        type_args
-                            .first()
-                            .is_some_and(|&elem| self.is_sendable_ty(elem, type_arg_map, active))
+                        type_args.first().is_some_and(|&elem| {
+                            self.is_sendable_ty_memo(
+                                elem,
+                                type_arg_map,
+                                active,
+                                cache,
+                                &mut local_cycle,
+                            )
+                        })
                     } else if *symbol == p.promise
                         || *symbol == p.object
                         || *symbol == p.array
@@ -3159,7 +3199,13 @@ impl<'a> Pass4Checker<'a> {
                                         }
                                     ) {
                                         info.ty.is_none_or(|f_ty| {
-                                            self.is_sendable_ty(f_ty, &child_map, active)
+                                            self.is_sendable_ty_memo(
+                                                f_ty,
+                                                &child_map,
+                                                active,
+                                                cache,
+                                                &mut local_cycle,
+                                            )
                                         })
                                     } else {
                                         true
@@ -3177,7 +3223,13 @@ impl<'a> Pass4Checker<'a> {
                                     |&m_sym| match &self.symbols().get(m_sym).kind {
                                         SymbolKind::EnumVariant { payload_types, .. } => {
                                             payload_types.iter().all(|(_, p_ty)| {
-                                                self.is_sendable_ty(*p_ty, &child_map, active)
+                                                self.is_sendable_ty_memo(
+                                                    *p_ty,
+                                                    &child_map,
+                                                    active,
+                                                    cache,
+                                                    &mut local_cycle,
+                                                )
                                             })
                                         }
                                         _ => true,
@@ -3190,7 +3242,13 @@ impl<'a> Pass4Checker<'a> {
                             } => {
                                 let child_map =
                                     self.build_type_arg_map(type_params, type_args, type_arg_map);
-                                self.is_sendable_ty(*target_ty, &child_map, active)
+                                self.is_sendable_ty_memo(
+                                    *target_ty,
+                                    &child_map,
+                                    active,
+                                    cache,
+                                    &mut local_cycle,
+                                )
                             }
                             _ => false,
                         }
@@ -3200,6 +3258,12 @@ impl<'a> Pass4Checker<'a> {
             };
 
         active.remove(&ty);
+        if !result || !local_cycle {
+            cache.insert(cache_key, result);
+        }
+        if local_cycle {
+            *hit_cycle = true;
+        }
         result
     }
 

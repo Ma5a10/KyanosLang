@@ -2335,33 +2335,33 @@ impl<'a, 'b> Resolver<'a, 'b> {
                         let size_ty = self.types.usize();
                         self.record_const_expr_types(expr, size_ty);
                         match self.eval_const_int(expr) {
-                        Ok(val) if val >= 1 => match u64::try_from(val) {
-                            Ok(len) => Some(len),
-                            Err(_) => {
+                            Ok(val) if val >= 1 => match u64::try_from(val) {
+                                Ok(len) => Some(len),
+                                Err(_) => {
+                                    self.diagnostics.push(diagnostic::invalid_fixed_array_size(
+                                        self.file_id,
+                                        expr.span,
+                                        format!(
+                                            "Fixed-length array size `{}` exceeds `u64` range",
+                                            val
+                                        ),
+                                    ));
+                                    None
+                                }
+                            },
+                            Ok(val) => {
                                 self.diagnostics.push(diagnostic::invalid_fixed_array_size(
                                     self.file_id,
                                     expr.span,
                                     format!(
-                                        "Fixed-length array size `{}` exceeds `u64` range",
+                                        "Fixed-length array size must be at least 1, got `{}`",
                                         val
                                     ),
                                 ));
                                 None
                             }
-                        },
-                        Ok(val) => {
-                            self.diagnostics.push(diagnostic::invalid_fixed_array_size(
-                                self.file_id,
-                                expr.span,
-                                format!(
-                                    "Fixed-length array size must be at least 1, got `{}`",
-                                    val
-                                ),
-                            ));
-                            None
-                        }
-                        Err(ConstEvalError::LimitExceeded) => {
-                            self.diagnostics.push(diagnostic::limit_exceeded(
+                            Err(ConstEvalError::LimitExceeded) => {
+                                self.diagnostics.push(diagnostic::limit_exceeded(
                                 self.file_id,
                                 expr.span,
                                 format!(
@@ -2369,10 +2369,10 @@ impl<'a, 'b> Resolver<'a, 'b> {
                                     self.options.max_recursion_depth
                                 ),
                             ));
-                            None
-                        }
-                        Err(err) => {
-                            let msg = match err {
+                                None
+                            }
+                            Err(err) => {
+                                let msg = match err {
                                 ConstEvalError::DivByZero => {
                                     "Division or remainder by zero in fixed-length array size"
                                 }
@@ -2387,15 +2387,15 @@ impl<'a, 'b> Resolver<'a, 'b> {
                                 }
                                 ConstEvalError::LimitExceeded => unreachable!(),
                             };
-                            self.diagnostics.push(diagnostic::invalid_fixed_array_size(
-                                self.file_id,
-                                expr.span,
-                                msg,
-                            ));
-                            None
+                                self.diagnostics.push(diagnostic::invalid_fixed_array_size(
+                                    self.file_id,
+                                    expr.span,
+                                    msg,
+                                ));
+                                None
+                            }
                         }
                     }
-                    },
                 };
                 let id = match resolved_len {
                     Some(len) => self.types.intern_fixed_array(elem_ty, len),
@@ -3282,11 +3282,13 @@ impl<'a, 'b> Resolver<'a, 'b> {
             };
 
             let mut active_stack = vec![(root_sym, root_args.clone())];
+            let mut safe_ty_cache = HashSet::new();
             let cycle_path = self.find_value_cycle_in_members(
                 root_sym,
                 &root_args,
                 &mut active_stack,
                 &mut safe_cache,
+                &mut safe_ty_cache,
             );
             active_stack.pop();
 
@@ -3311,6 +3313,7 @@ impl<'a, 'b> Resolver<'a, 'b> {
         type_args: &[TyId],
         active_stack: &mut Vec<(SymbolId, Vec<TyId>)>,
         safe_cache: &mut HashSet<(SymbolId, Vec<TyId>)>,
+        safe_ty_cache: &mut HashSet<TyId>,
     ) -> Option<Vec<String>> {
         let (type_params, member_tys) = match &self.symbols.get(sym_id).kind {
             SymbolKind::Struct {
@@ -3378,7 +3381,9 @@ impl<'a, 'b> Resolver<'a, 'b> {
             } else {
                 substitute_type(self.types, raw_ty, &subst)
             };
-            if let Some(chain) = self.check_inline_value_ty(member_ty, active_stack, safe_cache) {
+            if let Some(chain) =
+                self.check_inline_value_ty(member_ty, active_stack, safe_cache, safe_ty_cache)
+            {
                 return Some(chain);
             }
         }
@@ -3392,30 +3397,40 @@ impl<'a, 'b> Resolver<'a, 'b> {
         ty_id: TyId,
         active_stack: &mut Vec<(SymbolId, Vec<TyId>)>,
         safe_cache: &mut HashSet<(SymbolId, Vec<TyId>)>,
+        safe_ty_cache: &mut HashSet<TyId>,
     ) -> Option<Vec<String>> {
-        if ty_id.is_dummy() {
+        if ty_id.is_dummy() || safe_ty_cache.contains(&ty_id) {
             return None;
         }
         let ty = self.types.get(ty_id).clone();
         match ty {
             Ty::FixedArray { elem, .. } => {
-                self.check_inline_value_ty(elem, active_stack, safe_cache)
+                let res = self.check_inline_value_ty(elem, active_stack, safe_cache, safe_ty_cache);
+                if res.is_none() {
+                    safe_ty_cache.insert(ty_id);
+                }
+                res
             }
             Ty::Tuple(elems) => {
                 for e in elems {
-                    if let Some(chain) = self.check_inline_value_ty(e, active_stack, safe_cache) {
-                        return Some(chain);
-                    }
-                }
-                None
-            }
-            Ty::AnonymousStruct { fields, .. } => {
-                for f in fields {
-                    if let Some(chain) = self.check_inline_value_ty(f.ty, active_stack, safe_cache)
+                    if let Some(chain) =
+                        self.check_inline_value_ty(e, active_stack, safe_cache, safe_ty_cache)
                     {
                         return Some(chain);
                     }
                 }
+                safe_ty_cache.insert(ty_id);
+                None
+            }
+            Ty::AnonymousStruct { fields, .. } => {
+                for f in fields {
+                    if let Some(chain) =
+                        self.check_inline_value_ty(f.ty, active_stack, safe_cache, safe_ty_cache)
+                    {
+                        return Some(chain);
+                    }
+                }
+                safe_ty_cache.insert(ty_id);
                 None
             }
             Ty::Named { symbol, type_args } => {
@@ -3480,8 +3495,13 @@ impl<'a, 'b> Resolver<'a, 'b> {
                 }
 
                 active_stack.push(key.clone());
-                let res =
-                    self.find_value_cycle_in_members(symbol, &type_args, active_stack, safe_cache);
+                let res = self.find_value_cycle_in_members(
+                    symbol,
+                    &type_args,
+                    active_stack,
+                    safe_cache,
+                    safe_ty_cache,
+                );
                 active_stack.pop();
 
                 if res.is_none() {
@@ -3739,6 +3759,7 @@ pub(crate) fn substitute_type_with_self(
     subst: &HashMap<SymbolId, TyId>,
     self_replacement: Option<TyId>,
 ) -> TyId {
+    let mut memo = HashMap::new();
     substitute_type_with_self_inner(
         types,
         ty_id,
@@ -3746,10 +3767,11 @@ pub(crate) fn substitute_type_with_self(
         self_replacement,
         0,
         crate::DEFAULT_MAX_RECURSION_DEPTH,
+        &mut memo,
     )
 }
 
-/// Depth-guarded recursive helper backing [`substitute_type_with_self`].
+/// Depth-guarded, memoized recursive helper backing [`substitute_type_with_self`].
 fn substitute_type_with_self_inner(
     types: &mut TypeInterner,
     ty_id: TyId,
@@ -3757,16 +3779,20 @@ fn substitute_type_with_self_inner(
     self_replacement: Option<TyId>,
     depth: usize,
     max_depth: usize,
+    memo: &mut HashMap<TyId, TyId>,
 ) -> TyId {
     if ty_id.is_dummy() || (subst.is_empty() && self_replacement.is_none()) {
         return ty_id;
+    }
+    if let Some(&cached) = memo.get(&ty_id) {
+        return cached;
     }
     if depth >= max_depth {
         return types.error();
     }
     let next_depth = depth + 1;
     let ty = types.get(ty_id).clone();
-    match ty {
+    let result = match ty {
         Ty::TypeParam { symbol, .. } => subst.get(&symbol).copied().unwrap_or(ty_id),
         Ty::SelfType => self_replacement.unwrap_or(ty_id),
         Ty::Pointer { is_const, elem } => {
@@ -3777,6 +3803,7 @@ fn substitute_type_with_self_inner(
                 self_replacement,
                 next_depth,
                 max_depth,
+                memo,
             );
             if new_elem == elem {
                 ty_id
@@ -3792,6 +3819,7 @@ fn substitute_type_with_self_inner(
                 self_replacement,
                 next_depth,
                 max_depth,
+                memo,
             );
             if new_elem == elem {
                 ty_id
@@ -3807,6 +3835,7 @@ fn substitute_type_with_self_inner(
                 self_replacement,
                 next_depth,
                 max_depth,
+                memo,
             );
             if new_elem == elem {
                 ty_id
@@ -3826,6 +3855,7 @@ fn substitute_type_with_self_inner(
                         self_replacement,
                         next_depth,
                         max_depth,
+                        memo,
                     );
                     if ne != e {
                         changed = true;
@@ -3851,6 +3881,7 @@ fn substitute_type_with_self_inner(
                         self_replacement,
                         next_depth,
                         max_depth,
+                        memo,
                     );
                     if nt != f.ty {
                         changed = true;
@@ -3869,6 +3900,7 @@ fn substitute_type_with_self_inner(
                         self_replacement,
                         next_depth,
                         max_depth,
+                        memo,
                     );
                     if ns != m.sig {
                         changed = true;
@@ -3893,6 +3925,7 @@ fn substitute_type_with_self_inner(
                     self_replacement,
                     next_depth,
                     max_depth,
+                    memo,
                 );
                 if nt != p.ty {
                     changed = true;
@@ -3906,6 +3939,7 @@ fn substitute_type_with_self_inner(
                 self_replacement,
                 next_depth,
                 max_depth,
+                memo,
             );
             if nret != func.ret {
                 changed = true;
@@ -3919,6 +3953,7 @@ fn substitute_type_with_self_inner(
                     self_replacement,
                     next_depth,
                     max_depth,
+                    memo,
                 );
                 if ntarget != pred.target_ty {
                     changed = true;
@@ -3943,6 +3978,7 @@ fn substitute_type_with_self_inner(
                         self_replacement,
                         next_depth,
                         max_depth,
+                        memo,
                     );
                     if na != a {
                         changed = true;
@@ -3957,49 +3993,63 @@ fn substitute_type_with_self_inner(
             }
         }
         Ty::Primitive(_) | Ty::IntLiteral(_) | Ty::TypeVar(_) | Ty::Error => ty_id,
-    }
+    };
+    memo.insert(ty_id, result);
+    result
 }
 
 /// Returns the maximum nesting depth among a slice of generic type arguments.
-fn max_args_depth(types: &TypeInterner, args: &[TyId]) -> usize {
+pub(crate) fn max_args_depth(types: &TypeInterner, args: &[TyId]) -> usize {
+    let mut memo = HashMap::new();
     args.iter()
-        .map(|&a| ty_depth(types, a, 0))
+        .map(|&a| ty_depth(types, a, 0, &mut memo))
         .max()
         .unwrap_or(0)
 }
 
-/// Computes the structural nesting depth of a value type for polymorphic recursion detection.
-fn ty_depth(types: &TypeInterner, ty_id: TyId, depth: usize) -> usize {
+/// Computes the memoized structural nesting depth of a value type (capped at `64`).
+fn ty_depth(
+    types: &TypeInterner,
+    ty_id: TyId,
+    depth: usize,
+    memo: &mut HashMap<TyId, usize>,
+) -> usize {
     if ty_id.is_dummy() || depth >= 64 {
         return 0;
     }
-    match types.get(ty_id) {
+    if let Some(&cached) = memo.get(&ty_id) {
+        return cached;
+    }
+    let height = match types.get(ty_id) {
         Ty::Pointer { elem, .. } | Ty::Reference { elem, .. } | Ty::FixedArray { elem, .. } => {
-            1 + ty_depth(types, *elem, depth + 1)
+            1 + ty_depth(types, *elem, depth + 1, memo)
         }
         Ty::Tuple(elems) => {
             1 + elems
                 .iter()
-                .map(|&e| ty_depth(types, e, depth + 1))
+                .map(|&e| ty_depth(types, e, depth + 1, memo))
                 .max()
                 .unwrap_or(0)
         }
         Ty::AnonymousStruct { fields, .. } => {
             1 + fields
                 .iter()
-                .map(|f| ty_depth(types, f.ty, depth + 1))
+                .map(|f| ty_depth(types, f.ty, depth + 1, memo))
                 .max()
                 .unwrap_or(0)
         }
         Ty::Named { type_args, .. } => {
             1 + type_args
                 .iter()
-                .map(|&a| ty_depth(types, a, depth + 1))
+                .map(|&a| ty_depth(types, a, depth + 1, memo))
                 .max()
                 .unwrap_or(0)
         }
         _ => 1,
     }
+    .min(64);
+    memo.insert(ty_id, height);
+    height
 }
 
 /// Returns the inclusive `(min, max)` integer bounds for `prim` under `pointer_width`.
@@ -4229,38 +4279,48 @@ fn ty_references_any_type_param(
     ty_id: TyId,
     forbidden: &HashSet<SymbolId>,
 ) -> bool {
-    if ty_id.is_dummy() || forbidden.is_empty() {
+    let mut visited = HashSet::new();
+    ty_references_any_type_param_memo(types, ty_id, forbidden, &mut visited)
+}
+
+/// Memoized helper backing [`ty_references_any_type_param`] to avoid DAG blow-up.
+fn ty_references_any_type_param_memo(
+    types: &TypeInterner,
+    ty_id: TyId,
+    forbidden: &HashSet<SymbolId>,
+    visited: &mut HashSet<TyId>,
+) -> bool {
+    if ty_id.is_dummy() || forbidden.is_empty() || !visited.insert(ty_id) {
         return false;
     }
     match types.get(ty_id) {
         Ty::TypeParam { symbol, .. } => forbidden.contains(symbol),
         Ty::Pointer { elem, .. } | Ty::Reference { elem, .. } | Ty::FixedArray { elem, .. } => {
-            ty_references_any_type_param(types, *elem, forbidden)
+            ty_references_any_type_param_memo(types, *elem, forbidden, visited)
         }
         Ty::Tuple(elems) => elems
             .iter()
-            .any(|&e| ty_references_any_type_param(types, e, forbidden)),
+            .any(|&e| ty_references_any_type_param_memo(types, e, forbidden, visited)),
         Ty::AnonymousStruct { fields, methods } => {
             fields
                 .iter()
-                .any(|f| ty_references_any_type_param(types, f.ty, forbidden))
+                .any(|f| ty_references_any_type_param_memo(types, f.ty, forbidden, visited))
                 || methods
                     .iter()
-                    .any(|m| ty_references_any_type_param(types, m.sig, forbidden))
+                    .any(|m| ty_references_any_type_param_memo(types, m.sig, forbidden, visited))
         }
         Ty::Function(func) => {
             func.params
                 .iter()
-                .any(|p| ty_references_any_type_param(types, p.ty, forbidden))
-                || ty_references_any_type_param(types, func.ret, forbidden)
-                || func
-                    .type_predicate
-                    .as_ref()
-                    .is_some_and(|p| ty_references_any_type_param(types, p.target_ty, forbidden))
+                .any(|p| ty_references_any_type_param_memo(types, p.ty, forbidden, visited))
+                || ty_references_any_type_param_memo(types, func.ret, forbidden, visited)
+                || func.type_predicate.as_ref().is_some_and(|p| {
+                    ty_references_any_type_param_memo(types, p.target_ty, forbidden, visited)
+                })
         }
         Ty::Named { type_args, .. } => type_args
             .iter()
-            .any(|&a| ty_references_any_type_param(types, a, forbidden)),
+            .any(|&a| ty_references_any_type_param_memo(types, a, forbidden, visited)),
         Ty::Primitive(_) | Ty::SelfType | Ty::IntLiteral(_) | Ty::TypeVar(_) | Ty::Error => false,
     }
 }

@@ -673,3 +673,149 @@ function bad([a, b]: [int, int] = [a, 1]): int {
         SemaErrorCode::UseBeforeAssignment
     ));
 }
+
+/// Verifies oversized fixed-size arrays never OOM in `ctor_arg_types` on mismatched patterns (FIN-CRIT-01).
+#[test]
+fn oversized_fixed_array_switch_does_not_oom() {
+    let unit_mismatch = run_sema(
+        r#"
+function crash(arr: int[1000000000000]): int {
+    return switch (arr) {
+        case () => 1,
+        case () => 2,
+        default => 3,
+    };
+}
+"#,
+    );
+    assert!(has_error_code(&unit_mismatch, SemaErrorCode::TypeMismatch));
+
+    let struct_mismatch = run_sema(
+        r#"
+struct S { x: int }
+function crash(arr: int[1000000000000]): int {
+    return switch (arr) {
+        case S { x: 1 } => 1,
+        case S { x: 2 } => 2,
+        default => 3,
+    };
+}
+"#,
+    );
+    assert!(has_error_code(
+        &struct_mismatch,
+        SemaErrorCode::TypeMismatch
+    ));
+}
+
+/// Verifies the 60-arm `bool[30]` Maranget DoS input finishes immediately with `W1002` warnings (FIN-CRIT-01).
+#[test]
+fn maranget_dos_input_short_circuits_immediately() {
+    let mut src = String::from("function dos(a: bool[30]): int {\n    return switch (a) {\n");
+    for i in 0..30 {
+        for val in ["true", "false"] {
+            let mut elems = Vec::with_capacity(30);
+            for j in 0..30 {
+                elems.push(if j == i { val } else { "_" });
+            }
+            src.push_str(&format!("        case [{}] => 0,\n", elems.join(", ")));
+        }
+    }
+    src.push_str("    };\n}\n");
+
+    let out = run_sema(&src);
+    assert!(
+        !out.has_errors(),
+        "expected no errors, got: {:?}",
+        out.diagnostics
+    );
+    let w1002_count = out
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == Some(SemaErrorCode::UnreachableCode.as_str()))
+        .count();
+    assert_eq!(w1002_count, 58, "expected 58 W1002 warnings");
+}
+
+/// Verifies Maranget analysis exceeding `MAX_MARANGET_DEPTH` emits a single `E5004` error (FIN-CRIT-01).
+#[test]
+fn maranget_depth_limit_emits_e5004() {
+    let depth = 66;
+    let ty = format!("{}bool{}", "[".repeat(depth), "]".repeat(depth));
+    let t_pat = format!("{}true{}", "[".repeat(depth), "]".repeat(depth));
+    let f_pat = format!("{}false{}", "[".repeat(depth), "]".repeat(depth));
+    let src = format!(
+        "function deep(x: {ty}): int {{\n    return switch (x) {{\n        case {t_pat} => 1,\n        case {f_pat} => 2,\n    }};\n}}\n"
+    );
+
+    let out = run_sema(&src);
+    assert!(
+        has_error_code(&out, SemaErrorCode::LimitExceeded),
+        "expected E5004 LimitExceeded, got: {:?}",
+        out.diagnostics
+    );
+    let limit_count = out
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == Some(SemaErrorCode::LimitExceeded.as_str()))
+        .count();
+    assert_eq!(limit_count, 1, "expected exactly one E5004 per switch");
+}
+
+/// Verifies Maranget analysis stops with a single `E5004` when the step budget runs out below depth limit (FIN-CRIT-01).
+#[test]
+fn maranget_step_budget_exhaustion_emits_e5004() {
+    // Columns 0..18 each cover column 18 with opposite bools so no row becomes all-wild
+    // before depth 18, while the trailing all-true arm forces exploration across all 2^18 paths.
+    let n = 18;
+    let total = n + 1;
+    let mut src = format!("function budget(a: bool[{total}]): int {{\n    return switch (a) {{\n");
+    for i in 0..n {
+        for (vi, vt) in [("true", "false"), ("false", "true")] {
+            let mut elems = vec!["_"; total];
+            elems[i] = vi;
+            elems[n] = vt;
+            src.push_str(&format!("        case [{}] => 0,\n", elems.join(", ")));
+        }
+    }
+    let all_true = vec!["true"; total];
+    src.push_str(&format!("        case [{}] => 0,\n", all_true.join(", ")));
+    src.push_str("    };\n}\n");
+
+    let out = run_sema(&src);
+    assert!(
+        has_error_code(&out, SemaErrorCode::LimitExceeded),
+        "expected E5004 LimitExceeded, got: {:?}",
+        out.diagnostics
+    );
+    let limit_count = out
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == Some(SemaErrorCode::LimitExceeded.as_str()))
+        .count();
+    assert_eq!(limit_count, 1, "expected exactly one E5004 per switch");
+}
+
+/// Verifies a full-wildcard `default` arm short-circuits subsequent arms with `W1002` warnings.
+#[test]
+fn wildcard_default_short_circuits_later_arms() {
+    let mut src = String::from("function f(a: bool[30]): int {\n    return switch (a) {\n        default => 0,\n");
+    for _ in 0..5 {
+        let elems = vec!["true"; 30];
+        src.push_str(&format!("        case [{}] => 1,\n", elems.join(", ")));
+    }
+    src.push_str("    };\n}\n");
+
+    let out = run_sema(&src);
+    assert!(
+        !out.has_errors(),
+        "expected no errors, got: {:?}",
+        out.diagnostics
+    );
+    let w1002_count = out
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == Some(SemaErrorCode::UnreachableCode.as_str()))
+        .count();
+    assert_eq!(w1002_count, 5, "expected 5 W1002 warnings");
+}

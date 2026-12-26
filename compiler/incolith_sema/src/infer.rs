@@ -6,7 +6,7 @@
 
 //! Local bidirectional type-inference solver with Union-Find `{integer}` constraint tracking.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use incolith_ast::{NodeId, Span};
 use incolith_diag::{DiagnosticBag, FileId};
@@ -234,15 +234,29 @@ impl InferContext {
 
     /// Recursively resolves all inference variables nested inside `ty`.
     pub fn resolve_deep(&mut self, types: &mut TypeInterner, ty: TyId) -> TyId {
+        let mut memo = HashMap::new();
+        self.resolve_deep_memo(types, ty, &mut memo)
+    }
+
+    /// Memoized helper backing [`InferContext::resolve_deep`] to avoid DAG blow-up.
+    fn resolve_deep_memo(
+        &mut self,
+        types: &mut TypeInterner,
+        ty: TyId,
+        memo: &mut HashMap<TyId, TyId>,
+    ) -> TyId {
         let shallow = self.resolve_shallow(types, ty);
         if shallow.is_dummy() {
             return shallow;
         }
+        if let Some(&cached) = memo.get(&shallow) {
+            return cached;
+        }
         // Recursively resolve nested inference variables inside compound types, re-interning only when
         // a child type changes; leaf/atomic types are returned unchanged.
-        match types.get(shallow).clone() {
+        let result = match types.get(shallow).clone() {
             Ty::Pointer { is_const, elem } => {
-                let new_elem = self.resolve_deep(types, elem);
+                let new_elem = self.resolve_deep_memo(types, elem, memo);
                 if new_elem == elem {
                     shallow
                 } else {
@@ -250,7 +264,7 @@ impl InferContext {
                 }
             }
             Ty::Reference { is_const, elem } => {
-                let new_elem = self.resolve_deep(types, elem);
+                let new_elem = self.resolve_deep_memo(types, elem, memo);
                 if new_elem == elem {
                     shallow
                 } else {
@@ -258,7 +272,7 @@ impl InferContext {
                 }
             }
             Ty::FixedArray { elem, len } => {
-                let new_elem = self.resolve_deep(types, elem);
+                let new_elem = self.resolve_deep_memo(types, elem, memo);
                 if new_elem == elem {
                     shallow
                 } else {
@@ -270,7 +284,7 @@ impl InferContext {
                 let new_elems: Vec<TyId> = elems
                     .into_iter()
                     .map(|e| {
-                        let ne = self.resolve_deep(types, e);
+                        let ne = self.resolve_deep_memo(types, e, memo);
                         if ne != e {
                             changed = true;
                         }
@@ -288,7 +302,7 @@ impl InferContext {
                 let new_fields: Vec<AnonFieldTy> = fields
                     .into_iter()
                     .map(|mut f| {
-                        let nt = self.resolve_deep(types, f.ty);
+                        let nt = self.resolve_deep_memo(types, f.ty, memo);
                         if nt != f.ty {
                             changed = true;
                             f.ty = nt;
@@ -299,7 +313,7 @@ impl InferContext {
                 let new_methods: Vec<AnonMethodTy> = methods
                     .into_iter()
                     .map(|mut m| {
-                        let ns = self.resolve_deep(types, m.sig);
+                        let ns = self.resolve_deep_memo(types, m.sig, memo);
                         if ns != m.sig {
                             changed = true;
                             m.sig = ns;
@@ -316,19 +330,19 @@ impl InferContext {
             Ty::Function(mut func) => {
                 let mut changed = false;
                 for p in &mut func.params {
-                    let nt = self.resolve_deep(types, p.ty);
+                    let nt = self.resolve_deep_memo(types, p.ty, memo);
                     if nt != p.ty {
                         changed = true;
                         p.ty = nt;
                     }
                 }
-                let nret = self.resolve_deep(types, func.ret);
+                let nret = self.resolve_deep_memo(types, func.ret, memo);
                 if nret != func.ret {
                     changed = true;
                     func.ret = nret;
                 }
                 if let Some(pred) = &mut func.type_predicate {
-                    let ntarget = self.resolve_deep(types, pred.target_ty);
+                    let ntarget = self.resolve_deep_memo(types, pred.target_ty, memo);
                     if ntarget != pred.target_ty {
                         changed = true;
                         pred.target_ty = ntarget;
@@ -345,7 +359,7 @@ impl InferContext {
                 let new_args: Vec<TyId> = type_args
                     .into_iter()
                     .map(|a| {
-                        let na = self.resolve_deep(types, a);
+                        let na = self.resolve_deep_memo(types, a, memo);
                         if na != a {
                             changed = true;
                         }
@@ -364,7 +378,9 @@ impl InferContext {
             | Ty::IntLiteral(_)
             | Ty::TypeVar(_)
             | Ty::Error => shallow,
-        }
+        };
+        memo.insert(shallow, result);
+        result
     }
 
     /// Returns the root [`InferVarId`] and constraint if `ty` is an unresolved `{integer}`.
@@ -397,8 +413,19 @@ impl InferContext {
 
     /// Returns `true` if `ty` (or any nested component) contains an unresolved [`Ty::TypeVar`].
     pub fn contains_unresolved_type_var(&mut self, types: &TypeInterner, ty: TyId) -> bool {
+        let mut visited = HashSet::new();
+        self.contains_unresolved_type_var_memo(types, ty, &mut visited)
+    }
+
+    /// Memoized helper backing [`InferContext::contains_unresolved_type_var`] to avoid DAG blow-up.
+    fn contains_unresolved_type_var_memo(
+        &mut self,
+        types: &TypeInterner,
+        ty: TyId,
+        visited: &mut HashSet<TyId>,
+    ) -> bool {
         let resolved = self.resolve_shallow(types, ty);
-        if resolved.is_dummy() {
+        if resolved.is_dummy() || !visited.insert(resolved) {
             return false;
         }
         match types.get(resolved).clone() {
@@ -407,30 +434,30 @@ impl InferContext {
                 matches!(self.nodes[root.as_usize()], InferNode::TypeVar { .. })
             }
             Ty::Pointer { elem, .. } | Ty::Reference { elem, .. } | Ty::FixedArray { elem, .. } => {
-                self.contains_unresolved_type_var(types, elem)
+                self.contains_unresolved_type_var_memo(types, elem, visited)
             }
             Ty::Tuple(elems) => elems
                 .into_iter()
-                .any(|e| self.contains_unresolved_type_var(types, e)),
+                .any(|e| self.contains_unresolved_type_var_memo(types, e, visited)),
             Ty::Named { type_args, .. } => type_args
                 .into_iter()
-                .any(|a| self.contains_unresolved_type_var(types, a)),
+                .any(|a| self.contains_unresolved_type_var_memo(types, a, visited)),
             Ty::AnonymousStruct { fields, methods } => {
                 fields
                     .into_iter()
-                    .any(|f| self.contains_unresolved_type_var(types, f.ty))
+                    .any(|f| self.contains_unresolved_type_var_memo(types, f.ty, visited))
                     || methods
                         .into_iter()
-                        .any(|m| self.contains_unresolved_type_var(types, m.sig))
+                        .any(|m| self.contains_unresolved_type_var_memo(types, m.sig, visited))
             }
             Ty::Function(func) => {
                 func.params
                     .into_iter()
-                    .any(|p| self.contains_unresolved_type_var(types, p.ty))
-                    || self.contains_unresolved_type_var(types, func.ret)
-                    || func
-                        .type_predicate
-                        .is_some_and(|p| self.contains_unresolved_type_var(types, p.target_ty))
+                    .any(|p| self.contains_unresolved_type_var_memo(types, p.ty, visited))
+                    || self.contains_unresolved_type_var_memo(types, func.ret, visited)
+                    || func.type_predicate.is_some_and(|p| {
+                        self.contains_unresolved_type_var_memo(types, p.target_ty, visited)
+                    })
             }
             Ty::IntLiteral(_)
             | Ty::Primitive(_)
@@ -537,6 +564,34 @@ impl InferContext {
         b: TyId,
         _span: Span,
     ) -> Option<TyId> {
+        let mut memo = HashMap::new();
+        self.unify_memo(
+            types,
+            _symbols,
+            diagnostics,
+            file_id,
+            pointer_width,
+            a,
+            b,
+            _span,
+            &mut memo,
+        )
+    }
+
+    /// Memoized recursive helper backing [`InferContext::unify`] to avoid DAG pair blow-up.
+    #[allow(clippy::too_many_arguments)]
+    fn unify_memo(
+        &mut self,
+        types: &mut TypeInterner,
+        _symbols: &SymbolTable,
+        diagnostics: &mut DiagnosticBag,
+        file_id: FileId,
+        pointer_width: PointerWidth,
+        a: TyId,
+        b: TyId,
+        _span: Span,
+        memo: &mut HashMap<(TyId, TyId), TyId>,
+    ) -> Option<TyId> {
         let a = self.resolve_shallow(types, a);
         let b = self.resolve_shallow(types, b);
 
@@ -552,13 +607,16 @@ impl InferContext {
         if b == types.never() {
             return Some(a);
         }
+        if let Some(&cached) = memo.get(&(a, b)) {
+            return Some(cached);
+        }
 
         // Unify the shallow-resolved pair `(a, b)`:
         // - TypeVar: union with another TypeVar, link to IntLiteral, or bind after an occurs check.
         // - IntLiteral: merge IntLiteral constraints/sites, or bind and range-check against Primitive.
         // - Compound types (Named/FixedArray/Tuple/Pointer/Reference/Function): unify recursively on matching shape.
         // - All other mismatched pairs fail with `None`.
-        match (types.get(a).clone(), types.get(b).clone()) {
+        let result = match (types.get(a).clone(), types.get(b).clone()) {
             (Ty::TypeVar(va), Ty::TypeVar(vb)) => {
                 let ra = self.find(va);
                 let rb = self.find(vb);
@@ -641,7 +699,7 @@ impl InferContext {
             ) if sa == sb && args_a.len() == args_b.len() => {
                 let mut unified_args = Vec::with_capacity(args_a.len());
                 for (&xa, &xb) in args_a.iter().zip(args_b.iter()) {
-                    unified_args.push(self.unify(
+                    unified_args.push(self.unify_memo(
                         types,
                         _symbols,
                         diagnostics,
@@ -650,6 +708,7 @@ impl InferContext {
                         xa,
                         xb,
                         _span,
+                        memo,
                     )?);
                 }
                 Some(types.intern_named(sa, unified_args))
@@ -657,7 +716,7 @@ impl InferContext {
             (Ty::FixedArray { elem: ea, len: la }, Ty::FixedArray { elem: eb, len: lb })
                 if la == lb =>
             {
-                let elem = self.unify(
+                let elem = self.unify_memo(
                     types,
                     _symbols,
                     diagnostics,
@@ -666,13 +725,14 @@ impl InferContext {
                     ea,
                     eb,
                     _span,
+                    memo,
                 )?;
                 Some(types.intern_fixed_array(elem, la))
             }
             (Ty::Tuple(ea), Ty::Tuple(eb)) if ea.len() == eb.len() => {
                 let mut elems = Vec::with_capacity(ea.len());
                 for (&xa, &xb) in ea.iter().zip(eb.iter()) {
-                    elems.push(self.unify(
+                    elems.push(self.unify_memo(
                         types,
                         _symbols,
                         diagnostics,
@@ -681,6 +741,7 @@ impl InferContext {
                         xa,
                         xb,
                         _span,
+                        memo,
                     )?);
                 }
                 Some(types.intern_tuple(elems))
@@ -703,7 +764,7 @@ impl InferContext {
                     {
                         return None;
                     }
-                    let ty = self.unify(
+                    let ty = self.unify_memo(
                         types,
                         _symbols,
                         diagnostics,
@@ -712,6 +773,7 @@ impl InferContext {
                         a.ty,
                         b.ty,
                         _span,
+                        memo,
                     )?;
                     fields.push(AnonFieldTy {
                         name: a.name.clone(),
@@ -725,7 +787,7 @@ impl InferContext {
                     if a.name != b.name || a.is_optional != b.is_optional {
                         return None;
                     }
-                    let sig = self.unify(
+                    let sig = self.unify_memo(
                         types,
                         _symbols,
                         diagnostics,
@@ -734,6 +796,7 @@ impl InferContext {
                         a.sig,
                         b.sig,
                         _span,
+                        memo,
                     )?;
                     methods.push(AnonMethodTy {
                         name: a.name.clone(),
@@ -753,7 +816,7 @@ impl InferContext {
                     elem: eb,
                 },
             ) if ca == cb => {
-                let elem = self.unify(
+                let elem = self.unify_memo(
                     types,
                     _symbols,
                     diagnostics,
@@ -762,6 +825,7 @@ impl InferContext {
                     ea,
                     eb,
                     _span,
+                    memo,
                 )?;
                 Some(types.intern_pointer(elem, ca))
             }
@@ -775,7 +839,7 @@ impl InferContext {
                     elem: eb,
                 },
             ) if ca == cb => {
-                let elem = self.unify(
+                let elem = self.unify_memo(
                     types,
                     _symbols,
                     diagnostics,
@@ -784,6 +848,7 @@ impl InferContext {
                     ea,
                     eb,
                     _span,
+                    memo,
                 )?;
                 Some(types.intern_reference(elem, ca))
             }
@@ -801,7 +866,7 @@ impl InferContext {
                     {
                         return None;
                     }
-                    let ty = self.unify(
+                    let ty = self.unify_memo(
                         types,
                         _symbols,
                         diagnostics,
@@ -810,6 +875,7 @@ impl InferContext {
                         pa.ty,
                         pb.ty,
                         _span,
+                        memo,
                     )?;
                     params.push(FnParamTy {
                         ty,
@@ -819,7 +885,7 @@ impl InferContext {
                         is_readonly: pa.is_readonly,
                     });
                 }
-                let ret = self.unify(
+                let ret = self.unify_memo(
                     types,
                     _symbols,
                     diagnostics,
@@ -828,10 +894,11 @@ impl InferContext {
                     fa.ret,
                     fb.ret,
                     _span,
+                    memo,
                 )?;
                 let pred = match (fa.type_predicate, fb.type_predicate) {
                     (Some(pa), Some(pb)) if pa.param_index == pb.param_index => {
-                        let target_ty = self.unify(
+                        let target_ty = self.unify_memo(
                             types,
                             _symbols,
                             diagnostics,
@@ -840,6 +907,7 @@ impl InferContext {
                             pa.target_ty,
                             pb.target_ty,
                             _span,
+                            memo,
                         )?;
                         Some(TypePredicateTy {
                             param_index: pa.param_index,
@@ -858,7 +926,11 @@ impl InferContext {
                 }))
             }
             _ => None,
+        };
+        if let Some(res) = result {
+            memo.insert((a, b), res);
         }
+        result
     }
 
     /// Checks whether `from` is assignable to `to`, emitting `E2001` on mismatch.
@@ -1542,29 +1614,44 @@ impl InferContext {
 
     /// Returns `true` if inference variable `target` appears anywhere inside `ty`.
     fn occurs_in(&mut self, types: &TypeInterner, target: InferVarId, ty: TyId) -> bool {
+        let mut visited = HashSet::new();
+        self.occurs_in_memo(types, target, ty, &mut visited)
+    }
+
+    /// Memoized helper backing [`InferContext::occurs_in`] to avoid DAG blow-up.
+    fn occurs_in_memo(
+        &mut self,
+        types: &TypeInterner,
+        target: InferVarId,
+        ty: TyId,
+        visited: &mut HashSet<TyId>,
+    ) -> bool {
         let ty = self.resolve_shallow(types, ty);
+        if !visited.insert(ty) {
+            return false;
+        }
         match types.get(ty) {
             Ty::TypeVar(v) | Ty::IntLiteral(v) => self.find(*v) == target,
             Ty::Pointer { elem, .. } | Ty::Reference { elem, .. } | Ty::FixedArray { elem, .. } => {
-                self.occurs_in(types, target, *elem)
+                self.occurs_in_memo(types, target, *elem, visited)
             }
             Ty::Tuple(elems) => elems
                 .clone()
                 .into_iter()
-                .any(|e| self.occurs_in(types, target, e)),
+                .any(|e| self.occurs_in_memo(types, target, e, visited)),
             Ty::Named { type_args, .. } => type_args
                 .clone()
                 .into_iter()
-                .any(|a| self.occurs_in(types, target, a)),
+                .any(|a| self.occurs_in_memo(types, target, a, visited)),
             Ty::AnonymousStruct { fields, methods } => {
                 let field_tys: Vec<TyId> = fields.iter().map(|f| f.ty).collect();
                 let method_sigs: Vec<TyId> = methods.iter().map(|m| m.sig).collect();
                 field_tys
                     .into_iter()
-                    .any(|t| self.occurs_in(types, target, t))
+                    .any(|t| self.occurs_in_memo(types, target, t, visited))
                     || method_sigs
                         .into_iter()
-                        .any(|s| self.occurs_in(types, target, s))
+                        .any(|s| self.occurs_in_memo(types, target, s, visited))
             }
             Ty::Function(func) => {
                 let param_tys: Vec<TyId> = func.params.iter().map(|p| p.ty).collect();
@@ -1572,9 +1659,9 @@ impl InferContext {
                 let pred = func.type_predicate.as_ref().map(|p| p.target_ty);
                 param_tys
                     .into_iter()
-                    .any(|t| self.occurs_in(types, target, t))
-                    || self.occurs_in(types, target, ret)
-                    || pred.is_some_and(|t| self.occurs_in(types, target, t))
+                    .any(|t| self.occurs_in_memo(types, target, t, visited))
+                    || self.occurs_in_memo(types, target, ret, visited)
+                    || pred.is_some_and(|t| self.occurs_in_memo(types, target, t, visited))
             }
             Ty::Primitive(_) | Ty::TypeParam { .. } | Ty::SelfType | Ty::Error => false,
         }

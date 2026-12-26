@@ -667,3 +667,65 @@ function scale(v: Vec2, factor: int): Vec2 {
         panic!("expected Function decl");
     }
 }
+
+/// Verifies deeply shared DAG type aliases and structs complete in linear time without OOM (FIN-CRIT-02).
+#[test]
+fn dag_type_alias_and_struct_finish_fast_and_truncate_format() {
+    // Build a 35-level DAG of tuple aliases (2^35 leaf paths when unmemoized).
+    let mut alias_src = String::from("type T0 = int;\n");
+    for i in 1..=35 {
+        alias_src.push_str(&format!("type T{i} = [T{}, T{}];\n", i - 1, i - 1));
+    }
+    alias_src
+        .push_str("struct Holder { x: T35; }\nfunction force_format(v: T35): int { return v; }\n");
+    let alias_out = run_sema(&alias_src);
+    assert!(has_error_code(&alias_out, SemaErrorCode::TypeMismatch));
+    let max_msg_len = alias_out
+        .diagnostics()
+        .iter()
+        .map(|d| d.message.len())
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_msg_len < 8_192,
+        "expected truncated format_ty output, got {max_msg_len} bytes"
+    );
+
+    // Build a 35-level DAG of structs and pass it through Sendable (`Channel`) and C-FFI checks.
+    let mut struct_src = String::from("struct S0 { x: int; }\n");
+    for i in 1..=35 {
+        struct_src.push_str(&format!(
+            "struct S{i} {{ a: S{}; b: S{}; }}\n",
+            i - 1,
+            i - 1
+        ));
+    }
+    struct_src.push_str(
+        "extern \"C\" function take(s: S35): void;\nfunction test(ch: Channel<S35>): void {}\n",
+    );
+    let struct_out = run_sema(&struct_src);
+    assert!(
+        !struct_out.has_errors(),
+        "expected DAG struct to pass cleanly, got: {:?}",
+        struct_out.diagnostics()
+    );
+}
+
+/// Verifies chained generic tuple-duplication calls do not hang in `resolve_deep` (FIN-CRIT-02).
+#[test]
+fn dag_generic_call_chain_finishes_fast() {
+    let mut src = String::from(
+        "function dup<T>(x: T): [T, T] { return [x, x]; }\nfunction test(): void {\n    let v0 = 1;\n",
+    );
+    for i in 1..=25 {
+        src.push_str(&format!("    let v{i} = dup(v{});\n", i - 1));
+    }
+    src.push_str("}\n");
+
+    let out = run_sema(&src);
+    assert!(
+        !out.has_errors(),
+        "expected generic DAG chain to pass cleanly, got: {:?}",
+        out.diagnostics()
+    );
+}

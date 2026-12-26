@@ -2670,7 +2670,7 @@ impl<'a, 'ast> Pass3Checker<'a, 'ast> {
                         self.types.get(der_ty).clone(),
                         self.types.get(base_member.ty).clone(),
                     ) {
-                        let mut assumptions = HashSet::new();
+                        let mut assumptions = subtype::SubtypeState::new();
                         if !subtype::is_function_subtype(
                             self.types,
                             self.symbols,

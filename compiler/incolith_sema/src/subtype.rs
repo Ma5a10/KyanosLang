@@ -39,6 +39,30 @@ pub struct ResolvedMember {
 }
 
 /// Returns `true` if a value of type `from` can be assigned to a slot expecting `to`.
+/// Maximum recursion depth allowed during structural subtyping and interface conformance checks.
+const MAX_SUBTYPE_DEPTH: usize = 64;
+
+/// Maximum strictly-increasing generic expansion steps allowed for the same interface before rejecting.
+const MAX_INTERFACE_GROWTH_STEPS: usize = 6;
+
+/// Tracks coinductive assumptions, recursion depth, and active interface expansions during subtyping.
+pub(crate) struct SubtypeState {
+    assumptions: HashSet<(TyId, TyId)>,
+    depth: usize,
+    active_interfaces: Vec<(SymbolId, usize)>,
+}
+
+impl SubtypeState {
+    /// Creates an empty [`SubtypeState`] for a top-level subtype or conformance query.
+    pub(crate) fn new() -> Self {
+        Self {
+            assumptions: HashSet::new(),
+            depth: 0,
+            active_interfaces: Vec::new(),
+        }
+    }
+}
+
 pub fn is_assignable(
     types: &mut TypeInterner,
     symbols: &SymbolTable,
@@ -46,26 +70,43 @@ pub fn is_assignable(
     from: TyId,
     to: TyId,
 ) -> bool {
-    let mut assumptions = HashSet::new();
-    is_assignable_with_assumptions(types, symbols, prelude, from, to, &mut assumptions)
+    let mut state = SubtypeState::new();
+    is_assignable_with_assumptions(types, symbols, prelude, from, to, &mut state)
 }
 
-/// Checks assignability between `from` and `to` with coinductive cycle tracking.
+/// Checks assignability between `from` and `to` with coinductive cycle tracking and depth guards.
 pub(crate) fn is_assignable_with_assumptions(
     types: &mut TypeInterner,
     symbols: &SymbolTable,
     prelude: &PreludeSymbols,
     from: TyId,
     to: TyId,
-    assumptions: &mut HashSet<(TyId, TyId)>,
+    state: &mut SubtypeState,
 ) -> bool {
     if from == to || types.is_error(from) || types.is_error(to) || from == types.never() {
         return true;
     }
-    if assumptions.contains(&(from, to)) {
+    if state.assumptions.contains(&(from, to)) {
         return true;
     }
+    if state.depth >= MAX_SUBTYPE_DEPTH {
+        return false;
+    }
+    state.depth += 1;
+    let res = is_assignable_with_assumptions_inner(types, symbols, prelude, from, to, state);
+    state.depth -= 1;
+    res
+}
 
+/// Depth-accounted inner body backing [`is_assignable_with_assumptions`].
+fn is_assignable_with_assumptions_inner(
+    types: &mut TypeInterner,
+    symbols: &SymbolTable,
+    prelude: &PreludeSymbols,
+    from: TyId,
+    to: TyId,
+    assumptions: &mut SubtypeState,
+) -> bool {
     // C#-style separation: raw pointers (`*T`, `*const T`, `rawptr`) and second-class
     // borrow types (`&T`, `&const T`, `Span<T>`, `ReadonlySpan<T>`) do not box into `Object`.
     if to == prelude.object_ty {
@@ -75,11 +116,11 @@ pub(crate) fn is_assignable_with_assumptions(
                 ..
             } = symbols.get(*tp_sym).kind
             {
-                assumptions.insert((from, to));
+                assumptions.assumptions.insert((from, to));
                 let ok =
                     is_assignable_with_assumptions(types, symbols, prelude, bound, to, assumptions);
                 if !ok {
-                    assumptions.remove(&(from, to));
+                    assumptions.assumptions.remove(&(from, to));
                 }
                 return ok;
             }
@@ -98,11 +139,11 @@ pub(crate) fn is_assignable_with_assumptions(
             _ => None,
         };
         if let Some(bound) = bound_opt {
-            assumptions.insert((from, to));
+            assumptions.assumptions.insert((from, to));
             let ok =
                 is_assignable_with_assumptions(types, symbols, prelude, bound, to, assumptions);
             if !ok {
-                assumptions.remove(&(from, to));
+                assumptions.assumptions.remove(&(from, to));
             }
             return ok;
         }
@@ -214,7 +255,7 @@ pub(crate) fn is_function_subtype(
     prelude: &PreludeSymbols,
     sub_fn: &FunctionTy,
     base_fn: &FunctionTy,
-    assumptions: &mut HashSet<(TyId, TyId)>,
+    assumptions: &mut SubtypeState,
 ) -> bool {
     if sub_fn.type_param_count != base_fn.type_param_count
         || sub_fn.is_variadic != base_fn.is_variadic
@@ -345,20 +386,13 @@ pub fn check_interface_conformance(
     iface_sym: SymbolId,
     iface_args: &[TyId],
 ) -> Result<(), Vec<String>> {
-    let mut assumptions = HashSet::new();
+    let mut state = SubtypeState::new();
     check_interface_conformance_inner(
-        types,
-        symbols,
-        prelude,
-        src_ty,
-        iface_sym,
-        iface_args,
-        &mut assumptions,
-        true,
+        types, symbols, prelude, src_ty, iface_sym, iface_args, &mut state, true,
     )
 }
 
-/// Implements coinductive structural `interface` conformance with optional diagnostic detail collection.
+/// Implements coinductive structural `interface` conformance with depth and expansion guards.
 #[allow(clippy::too_many_arguments)]
 fn check_interface_conformance_inner(
     types: &mut TypeInterner,
@@ -367,7 +401,7 @@ fn check_interface_conformance_inner(
     src_ty: TyId,
     iface_sym: SymbolId,
     iface_args: &[TyId],
-    assumptions: &mut HashSet<(TyId, TyId)>,
+    assumptions: &mut SubtypeState,
     collect_errors: bool,
 ) -> Result<(), Vec<String>> {
     if src_ty.is_dummy() || types.is_error(src_ty) || src_ty == types.never() {
@@ -398,10 +432,73 @@ fn check_interface_conformance_inner(
     if src_ty == iface_ty {
         return Ok(());
     }
-    if !assumptions.insert((src_ty, iface_ty)) {
+    if !assumptions.assumptions.insert((src_ty, iface_ty)) {
         return Ok(());
     }
 
+    // Reject unbounded generic interface expansion (e.g. `interface Grow<T> { next(): Grow<T[]>; }`).
+    let cur_depth = crate::resolve::max_args_depth(types, iface_args);
+    let mut growth_steps = 0usize;
+    let mut max_seen: Option<usize> = None;
+    for &(prev_iface, prev_depth) in &assumptions.active_interfaces {
+        if prev_iface == iface_sym {
+            match max_seen {
+                Some(m) if prev_depth > m => {
+                    growth_steps += 1;
+                    max_seen = Some(prev_depth);
+                }
+                None => max_seen = Some(prev_depth),
+                _ => {}
+            }
+        }
+    }
+    if assumptions.depth >= MAX_SUBTYPE_DEPTH
+        || max_seen.is_some_and(|m| cur_depth > m && growth_steps + 1 >= MAX_INTERFACE_GROWTH_STEPS)
+    {
+        assumptions.assumptions.remove(&(src_ty, iface_ty));
+        return if collect_errors {
+            let src_str = types.format_ty(src_ty, symbols);
+            let iface_str = types.format_ty(iface_ty, symbols);
+            Err(vec![format!(
+                "Interface conformance check between `{}` and `{}` exceeded expansion limit",
+                src_str, iface_str
+            )])
+        } else {
+            Err(Vec::new())
+        };
+    }
+
+    assumptions.active_interfaces.push((iface_sym, cur_depth));
+    assumptions.depth += 1;
+    let result = check_interface_conformance_body(
+        types,
+        symbols,
+        prelude,
+        src_ty,
+        iface_sym,
+        iface_args,
+        iface_ty,
+        assumptions,
+        collect_errors,
+    );
+    assumptions.depth -= 1;
+    assumptions.active_interfaces.pop();
+    result
+}
+
+/// Checks conformance members for `(src_ty, iface_ty)` after active-expansion guards succeed.
+#[allow(clippy::too_many_arguments)]
+fn check_interface_conformance_body(
+    types: &mut TypeInterner,
+    symbols: &SymbolTable,
+    prelude: &PreludeSymbols,
+    src_ty: TyId,
+    iface_sym: SymbolId,
+    iface_args: &[TyId],
+    iface_ty: TyId,
+    assumptions: &mut SubtypeState,
+    collect_errors: bool,
+) -> Result<(), Vec<String>> {
     // If `src_ty` is a bounded generic type parameter `T extends Bound`, delegate to its constraint bound.
     if let Ty::TypeParam { symbol: tp_sym, .. } = types.get(src_ty) {
         let bound_opt = match symbols.get(*tp_sym).kind {
@@ -414,7 +511,7 @@ fn check_interface_conformance_inner(
         if ok {
             return Ok(());
         }
-        assumptions.remove(&(src_ty, iface_ty));
+        assumptions.assumptions.remove(&(src_ty, iface_ty));
         return if collect_errors {
             let src_str = types.format_ty(src_ty, symbols);
             let iface_str = types.format_ty(iface_ty, symbols);
@@ -470,7 +567,7 @@ fn check_interface_conformance_inner(
                         ConformanceProp::Missing => {
                             if !*req_opt {
                                 if !collect_errors {
-                                    assumptions.remove(&(src_ty, iface_ty));
+                                    assumptions.assumptions.remove(&(src_ty, iface_ty));
                                     return Err(Vec::new());
                                 }
                                 errors.push(format!(
@@ -481,7 +578,7 @@ fn check_interface_conformance_inner(
                         }
                         ConformanceProp::NonPublic => {
                             if !collect_errors {
-                                assumptions.remove(&(src_ty, iface_ty));
+                                assumptions.assumptions.remove(&(src_ty, iface_ty));
                                 return Err(Vec::new());
                             }
                             errors.push(format!(
@@ -491,7 +588,7 @@ fn check_interface_conformance_inner(
                         }
                         ConformanceProp::WrongKind => {
                             if !collect_errors {
-                                assumptions.remove(&(src_ty, iface_ty));
+                                assumptions.assumptions.remove(&(src_ty, iface_ty));
                                 return Err(Vec::new());
                             }
                             errors.push(format!(
@@ -507,7 +604,7 @@ fn check_interface_conformance_inner(
                         } => {
                             if !is_readable {
                                 if !collect_errors {
-                                    assumptions.remove(&(src_ty, iface_ty));
+                                    assumptions.assumptions.remove(&(src_ty, iface_ty));
                                     return Err(Vec::new());
                                 }
                                 errors.push(format!(
@@ -518,7 +615,7 @@ fn check_interface_conformance_inner(
                             }
                             if !*req_ro && !is_writable {
                                 if !collect_errors {
-                                    assumptions.remove(&(src_ty, iface_ty));
+                                    assumptions.assumptions.remove(&(src_ty, iface_ty));
                                     return Err(Vec::new());
                                 }
                                 errors.push(format!(
@@ -529,7 +626,7 @@ fn check_interface_conformance_inner(
                             }
                             if src_opt && !*req_opt {
                                 if !collect_errors {
-                                    assumptions.remove(&(src_ty, iface_ty));
+                                    assumptions.assumptions.remove(&(src_ty, iface_ty));
                                     return Err(Vec::new());
                                 }
                                 errors.push(format!(
@@ -566,7 +663,7 @@ fn check_interface_conformance_inner(
                             };
                             if !type_ok {
                                 if !collect_errors {
-                                    assumptions.remove(&(src_ty, iface_ty));
+                                    assumptions.assumptions.remove(&(src_ty, iface_ty));
                                     return Err(Vec::new());
                                 }
                                 let found_str = types.format_ty(src_prop_ty, symbols);
@@ -595,7 +692,7 @@ fn check_interface_conformance_inner(
                     match lookup_conformance_method(types, symbols, prelude, src_ty, &m_name) {
                         ConformanceMethod::Missing => {
                             if !collect_errors {
-                                assumptions.remove(&(src_ty, iface_ty));
+                                assumptions.assumptions.remove(&(src_ty, iface_ty));
                                 return Err(Vec::new());
                             }
                             errors.push(format!(
@@ -605,7 +702,7 @@ fn check_interface_conformance_inner(
                         }
                         ConformanceMethod::NonPublic => {
                             if !collect_errors {
-                                assumptions.remove(&(src_ty, iface_ty));
+                                assumptions.assumptions.remove(&(src_ty, iface_ty));
                                 return Err(Vec::new());
                             }
                             errors.push(format!(
@@ -615,7 +712,7 @@ fn check_interface_conformance_inner(
                         }
                         ConformanceMethod::WrongKind => {
                             if !collect_errors {
-                                assumptions.remove(&(src_ty, iface_ty));
+                                assumptions.assumptions.remove(&(src_ty, iface_ty));
                                 return Err(Vec::new());
                             }
                             errors.push(format!(
@@ -637,7 +734,7 @@ fn check_interface_conformance_inner(
                             };
                             if !sig_ok {
                                 if !collect_errors {
-                                    assumptions.remove(&(src_ty, iface_ty));
+                                    assumptions.assumptions.remove(&(src_ty, iface_ty));
                                     return Err(Vec::new());
                                 }
                                 let found_str = types.format_ty(src_sig, symbols);
@@ -668,7 +765,7 @@ fn check_interface_conformance_inner(
                 assumptions,
             ) {
                 if !collect_errors {
-                    assumptions.remove(&(src_ty, iface_ty));
+                    assumptions.assumptions.remove(&(src_ty, iface_ty));
                     return Err(Vec::new());
                 }
                 let val_str = types.format_ty(req_val_ty, symbols);
@@ -687,7 +784,7 @@ fn check_interface_conformance_inner(
     if errors.is_empty() {
         Ok(())
     } else {
-        assumptions.remove(&(src_ty, iface_ty));
+        assumptions.assumptions.remove(&(src_ty, iface_ty));
         Err(errors)
     }
 }
@@ -853,7 +950,7 @@ fn supports_index_signature(
     src_ty: TyId,
     key_prim: PrimitiveTy,
     req_val_ty: TyId,
-    assumptions: &mut HashSet<(TyId, TyId)>,
+    assumptions: &mut SubtypeState,
 ) -> bool {
     if let Some(elem_ty) = prelude
         .as_array(types, src_ty)
@@ -1123,27 +1220,43 @@ fn find_non_object_safe_interface_inner(
 
 /// Returns `true` if `Ty::SelfType` appears anywhere inside `ty_id`.
 fn contains_self_type(types: &TypeInterner, ty_id: TyId) -> bool {
-    if ty_id.is_dummy() {
+    let mut visited = HashSet::new();
+    contains_self_type_memo(types, ty_id, &mut visited)
+}
+
+/// Memoized helper backing [`contains_self_type`] to avoid DAG blow-up.
+fn contains_self_type_memo(types: &TypeInterner, ty_id: TyId, visited: &mut HashSet<TyId>) -> bool {
+    if ty_id.is_dummy() || !visited.insert(ty_id) {
         return false;
     }
     match types.get(ty_id) {
         Ty::SelfType => true,
         Ty::Pointer { elem, .. } | Ty::Reference { elem, .. } | Ty::FixedArray { elem, .. } => {
-            contains_self_type(types, *elem)
+            contains_self_type_memo(types, *elem, visited)
         }
-        Ty::Tuple(elems) => elems.iter().any(|&e| contains_self_type(types, e)),
-        Ty::Named { type_args, .. } => type_args.iter().any(|&a| contains_self_type(types, a)),
+        Ty::Tuple(elems) => elems
+            .iter()
+            .any(|&e| contains_self_type_memo(types, e, visited)),
+        Ty::Named { type_args, .. } => type_args
+            .iter()
+            .any(|&a| contains_self_type_memo(types, a, visited)),
         Ty::AnonymousStruct { fields, methods } => {
-            fields.iter().any(|f| contains_self_type(types, f.ty))
-                || methods.iter().any(|m| contains_self_type(types, m.sig))
+            fields
+                .iter()
+                .any(|f| contains_self_type_memo(types, f.ty, visited))
+                || methods
+                    .iter()
+                    .any(|m| contains_self_type_memo(types, m.sig, visited))
         }
         Ty::Function(func) => {
-            func.params.iter().any(|p| contains_self_type(types, p.ty))
-                || contains_self_type(types, func.ret)
+            func.params
+                .iter()
+                .any(|p| contains_self_type_memo(types, p.ty, visited))
+                || contains_self_type_memo(types, func.ret, visited)
                 || func
                     .type_predicate
                     .as_ref()
-                    .is_some_and(|p| contains_self_type(types, p.target_ty))
+                    .is_some_and(|p| contains_self_type_memo(types, p.target_ty, visited))
         }
         Ty::Primitive(_)
         | Ty::TypeParam { .. }
@@ -1630,11 +1743,9 @@ fn lookup_instance_member_with_self(
             lookup_object_fallback_member(symbols, prelude, name)
         }
         Ty::IntLiteral(_) => lookup_object_fallback_member(symbols, prelude, name),
-        Ty::Pointer { .. }
-        | Ty::Reference { .. }
-        | Ty::SelfType
-        | Ty::TypeVar(_)
-        | Ty::Error => None,
+        Ty::Pointer { .. } | Ty::Reference { .. } | Ty::SelfType | Ty::TypeVar(_) | Ty::Error => {
+            None
+        }
     }
 }
 
